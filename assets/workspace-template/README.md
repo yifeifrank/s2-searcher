@@ -207,11 +207,13 @@ Codex-native online tasks additionally write `cache/native_searches.ndjson` and 
 
 `direct_api` and `coder_mode=api` additionally write `<task>/output/final_report.json`; the optional coder also records `api/coder_request.json`, `api/coder_response.json`, and `api/coder_execution.json`.
 
-Use `--retry-manifest` to write only failed or timed-out rows for later resumption.
+Use `--retry-manifest` to choose where to write failed, timed-out, skipped, or aborted rows for later resumption. A batch stays incomplete while any row needs a retry.
 
 Inquiry tasks use the same per-task artifacts under `tasks/inquiries/<task_id>/`, plus `inquiry_progress.json` and `inquiry_result.json` instead of collection-level batch summaries.
 
-For unattended batches, the launcher also provides periodic progress heartbeats, per-stage process timeouts, full process-tree cleanup, Codex/Claude session references for `--resume`, token/error parsing, and zero-child-agent auditing. Auth and quota failures abort safely by default. Use `--api-failure-mode pause` only when you intentionally want quota failures to pause and retry after `--quota-pause-seconds`; authentication failures still abort. The optional API coder remains exactly one model request per row even when agent retries are enabled.
+For unattended batches, the launcher provides progress heartbeats, per-stage timeouts, process-tree cleanup, Codex and Claude session references for `--resume`, token and error parsing, and zero-child-agent auditing. Authentication and quota failures stop admission by default. Active workers can finish and seal valid results. Queued workers, retries and optional API coding wait for admission. Use `--api-failure-mode pause` to retry quota failures after `--quota-pause-seconds`. Authentication failures still stop admission in that mode. The optional API coder makes one model request per row even when agent retries are enabled.
+
+Codex workers disable discovery of account apps and plugins on new and resumed launches. Native search remains available. Set `CODEX_RESEARCH_APPS=1` before preparing or running a task that needs an approved app or plugin. The launcher checks this setting when resuming a task.
 
 ### I/O memory bounds
 
@@ -226,7 +228,7 @@ These positive integer settings may be inherited from the environment or supplie
 | `RESEARCH_EVENT_CHILD_LIMIT` | 4096 | 65536 |
 | `RESEARCH_HTTP_MAX_RESPONSE_BYTES` | 16777216 | A positive byte limit selected by the operator |
 
-The event record and child count limits also bound retained native-source and recovery-audit metadata. HTTP helpers check both declared and streamed response sizes before decoding or JSON parsing, reject non-identity content encodings, and stop without retry or provider fallback when a response violates the policy. Bodies and evidence are never silently truncated. Increase a bound only after inspecting the retained diagnostics and expected source size.
+The event record and child count limits also bound retained native-source and recovery-audit metadata. HTTP helpers check both declared and streamed response sizes before decoding or JSON parsing and reject non-identity content encodings. Text retrieval rejects known binary media types, binary signatures and unexpected control bytes. Use a text extraction backend or import a separately extracted source for those downloads. A policy violation ends the request without retry or provider fallback. Increase a bound only after inspecting the retained diagnostics and expected source size.
 
 These I/O bounds do not limit an agent's entire address space or arbitrary commands it launches. Use operating-system worker memory limits for that protection. Updating the installed skill affects future scaffolds; existing copied workspaces need their launcher and research tools updated separately.
 
@@ -253,6 +255,8 @@ the sealed files and returns without another model call. Missing or changed
 sealed files are errors. These hashes detect byte changes; they do not establish
 factual accuracy or include externally stored runtime sessions. Results remain
 unreviewed drafts.
+
+When API coding is pending, the launcher reuses a research freeze only if it passes validation and the latest logged research attempt has a successful launcher receipt. If the launcher has a session identity, it continues failed or interrupted research in that session.
 
 Source refreshes create immutable cache revisions. Evidence records bind the
 page hash, exact cited lines and representation kind (`source_text`, `excerpt`,

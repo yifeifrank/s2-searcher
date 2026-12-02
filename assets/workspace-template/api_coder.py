@@ -13,15 +13,21 @@ from typing import Any
 
 from direct_api import load_env, load_object, parse_json_output, resolve_input
 from tools.instruction_contract import extract_codebook
+from tools.native_search_capture import bounded_native_receipt
+
+
+NATIVE_CODER_CONTEXT_CHARACTERS = 40000
 
 
 def now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def load_ndjson(path: Path) -> list[dict[str, Any]]:
+def load_ndjson(path: Path, *, native_task_root: Path | None = None) -> list[dict[str, Any]]:
+    text = (path.read_text(encoding="utf-8-sig", errors="replace") if native_task_root is None
+            else bounded_native_receipt(native_task_root, path.name))
     rows: list[dict[str, Any]] = []
-    for raw in path.read_text(encoding="utf-8-sig", errors="replace").splitlines():
+    for raw in text.split("\n"):
         if not raw.strip():
             continue
         value = json.loads(raw)
@@ -62,6 +68,48 @@ def archived_evidence(task_root: Path) -> list[dict[str, Any]]:
     return materialized
 
 
+def native_search_context(task_root: Path, max_characters: int) -> dict[str, Any] | None:
+    """Select whole returned results for coding while leaving the archive intact."""
+    if max_characters < len(json.dumps({"results": [], "omitted_result_count": 0})):
+        return None
+    cache = task_root / "cache"
+    searches = load_ndjson(cache / "native_searches.ndjson", native_task_root=task_root)
+    if not any(row.get("returned_results") for row in searches):
+        return None
+    sources = {
+        row["url"]: row
+        for row in load_ndjson(cache / "native_sources.ndjson", native_task_root=task_root)
+    }
+    candidates: list[tuple[tuple[bool, bool], dict[str, Any]]] = []
+    for search in searches:
+        for returned in search.get("returned_results", []):
+            source = sources.get(returned.get("source_url"), {})
+            result = {
+                **returned,
+                "event_id": search["event_id"],
+                "event_log": search["event_log"],
+                "event_line": search["event_line"],
+                "event_sha256": search["event_sha256"],
+                "event_action": search["action"],
+                "event_query": search["query"],
+                "snapshot_status": source.get("snapshot", {}).get("status", "unknown"),
+            }
+            candidates.append(((not bool(returned["returned_text"]), not source.get("used_in_report")), result))
+    candidates.sort(key=lambda candidate: candidate[0])
+
+    context: dict[str, Any] = {"results": [], "omitted_result_count": len(candidates)}
+    characters = len(json.dumps(context, ensure_ascii=False))
+    if characters > max_characters:
+        return None
+    for _, result in candidates:
+        size = len(json.dumps(result, ensure_ascii=False)) + (2 if context["results"] else 0)
+        if characters + size <= max_characters:
+            context["results"].append(result)
+            context["omitted_result_count"] -= 1
+            characters += size
+    return context
+
+
 def execute(task_root: Path, framework_root: Path) -> dict[str, Any]:
     load_env(framework_root / ".env")
     contract = load_object(task_root / "task_contract.json", "task contract")
@@ -70,7 +118,7 @@ def execute(task_root: Path, framework_root: Path) -> dict[str, Any]:
         raise RuntimeError("api_coder.py is only for a frozen local_agent or online_agent research package")
     if decision.get("coder_mode") != "api":
         raise RuntimeError("route_decision.json does not enable coder_mode=api")
-    from validate import research_check
+    from validate import CODEX_NATIVE_WORKFLOW, research_check
     diagnostics = io.StringIO()
     try:
         with contextlib.redirect_stdout(diagnostics):
@@ -110,6 +158,15 @@ def execute(task_root: Path, framework_root: Path) -> dict[str, Any]:
             f"Frozen coding input is {len(serialized)} characters, exceeding {max_characters}; "
             "refine the archive or configure a larger limit"
         )
+    if decision.get("workflow_prompt") == CODEX_NATIVE_WORKFLOW:
+        native_budget = min(
+            NATIVE_CODER_CONTEXT_CHARACTERS,
+            max_characters - len(serialized) - len(', "native_search_returns": '),
+        )
+        native_context = native_search_context(task_root, native_budget)
+        if native_context is not None:
+            research_context["native_search_returns"] = native_context
+            serialized = json.dumps(research_context, ensure_ascii=False)
 
     model = os.environ.get("EVIDENCE_CODER_MODEL", "").strip()
     api_key = os.environ.get("EVIDENCE_CODER_API_KEY", "").strip()

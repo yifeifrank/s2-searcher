@@ -35,6 +35,8 @@ A user's initial research request authorizes preparation and dry-run validation 
 
 Never ask a user to paste provider keys into a chat prompt. For Codex, use native search plus automatic launcher capture by default; the background snapshotter uses anonymous Jina unless the user selects metadata-only preservation or another backend. For Claude or explicitly provider-backed Codex work, configure Firecrawl search with Exa fallback and Exa retrieval with Firecrawl fallback; do not add direct HTTP as a default because Claude's network allow-list does not permit arbitrary destination domains. Create credential placeholders only when needed, and tell the user where to provision keys through a local secret mechanism. Check availability without printing, logging, or copying credential values.
 
+Use the canonical S² Searcher package for new workspaces that need Inquiry or launcher-managed native search. Locally maintained `research-workspace-builder` copies may have different fixes. Install S² separately when a builder copy is still in use, and follow the existing workspace's pinned version for continuation. See [reconciliation guidance](README.md#reconcile-local-builder-changes).
+
 ## Study-mode input
 
 Prefer one Markdown file containing prose instructions and a `## Codebook` section with one or more fenced JSON objects. The user may supply it, or the agent may create it from an approved ordinary-language study design. The prose defines research/coding requirements; the JSON chunks jointly define output fields and format. Top-level keys must be unique across chunks. The builder extracts their merged object to `inputs/codebook.json`, and validation requires exact equality.
@@ -149,6 +151,8 @@ The generated package includes:
 ## Permissions
 
 The generated Codex project defaults to `workspace-write` with network access and `approval_policy = "never"`. This lets the standalone session write task artifacts and call online research services while denying filesystem escalation without pausing a non-interactive batch. Claude projects enable the Bash sandbox, fail closed when it is unavailable, restrict network access to the bundled research backends, and use `dontAsk` so unapproved actions are denied rather than paused.
+
+The Codex launcher disables account app and plugin discovery by default. Native search remains available. Set `CODEX_RESEARCH_APPS=1` before preparation when the task explicitly needs an approved app or plugin. The choice is recorded with the task's execution settings.
 
 The launchers must not bypass these protections by default. `--unsafe-unattended` is the only opt-in bypass and is appropriate only inside an externally isolated container or virtual machine. Make this distinction prominent in generated and repository documentation. Permission settings do not supply credentials or eliminate prompt-injection and data-egress risks; recommend provider-scoped keys and non-sensitive workspaces.
 

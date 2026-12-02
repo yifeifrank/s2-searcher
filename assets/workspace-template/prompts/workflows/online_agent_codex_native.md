@@ -91,13 +91,15 @@ The contract's `max_search_calls` remains a ceiling rather than a target. Finish
 
 Write ordinary visible source citations in `research_report.md`, preferably descriptive Markdown links to the original URLs. Do not manufacture line numbers, paste source paragraphs solely for archival purposes, or call `tools/research_tools.py` for native web sources.
 
-The launcher will automatically preserve every search event and source URL observable in the Codex JSONL stream or the final report. A source may therefore reach one of three evidence levels:
+The launcher preserves completed web-search events and observable source URLs from the Codex JSONL stream or the final report. When a completed event exposes a structured result list, the launcher also retains available result IDs, titles, URLs and returned text in `cache/native_searches.ndjson`. Validation checks each result against its hashed event in the saved attempt log. A failed snapshot can still have returned text. An optional API coder can receive a bounded selection of whole results, labeled as search-result excerpts or metadata, with an omitted-result count. Keep those representations distinct from independently retrieved page text.
+
+A source may reach one of three evidence levels:
 
 - **source traceable**: native-search metadata and original URL are preserved;
 - **source preserved**: a background retriever also saved a hashed local snapshot;
 - **claim auditable**: a separate line-addressable workflow selected exact supporting lines.
 
-This native workflow requires source traceability, not fabricated line-level precision. An internally consulted result that Codex never exposes in its event stream or report is outside the observable archive boundary.
+This native workflow requires source traceability, not fabricated line-level precision. An internally consulted result that Codex never exposes in its event stream or report is outside the observable archive boundary. Recovery from historical provider transcripts or delayed tool outputs follows the originating project's workflow.
 
 ## Iteration and completion
 

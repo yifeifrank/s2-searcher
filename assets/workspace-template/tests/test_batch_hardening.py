@@ -7,6 +7,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 from pathlib import Path
 
 
@@ -342,6 +343,31 @@ class BudgetTests(unittest.TestCase):
 
 
 class ProcessControlTests(unittest.TestCase):
+    def test_codex_discovery_is_disabled_unless_explicitly_enabled(self) -> None:
+        overrides = {"features.apps=false", "features.plugins=false", "features.remote_plugin=false"}
+        with tempfile.TemporaryDirectory() as temporary:
+            for session in ("", "fixture-session"):
+                for opt_in in ("0", "1"):
+                    with self.subTest(session=session, opt_in=opt_in), mock.patch.dict(
+                        batch.os.environ, {"CODEX_EXE": "fake-codex", "CODEX_RESEARCH_APPS": opt_in}
+                    ):
+                        command = batch.codex_command("", Path(temporary), session, native_search=True)
+                        self.assertIn("--search", command)
+                        expected = set() if opt_in == "1" else overrides
+                        self.assertEqual(overrides.intersection(command[:command.index("exec")]), expected)
+
+    def test_readonly_database_diagnostic_is_not_authentication_failure(self) -> None:
+        for diagnostic in (
+            b"ERROR failed to initialize in-process app-server client: attempt to write a readonly database",
+            b"ERROR attempt to write a readonly database",
+        ):
+            with self.subTest(diagnostic=diagnostic):
+                warnings = batch.extract_api_warnings(diagnostic, {})
+                self.assertEqual(warnings["api_warning_categories"], ["runtime"])
+                self.assertEqual(warnings["api_failure_categories"], [])
+        warnings = batch.extract_api_warnings(b"ERROR 401 Unauthorized", {})
+        self.assertEqual(warnings["api_failure_categories"], ["auth"])
+
     def test_resume_commands_keep_prompt_on_stdin(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             task_root = Path(temporary)
@@ -436,9 +462,13 @@ class ProcessControlTests(unittest.TestCase):
             self.addCleanup(temporary.cleanup)
             root = Path(temporary.name)
             progress = batch.Progress(root, ["task-1"])
-            control = batch.BatchControl("abort", 1, 0, progress, batch.ProcessRegistry())
-            action = await control.handle_global_failure("task-1", ["auth"], "authentication failed")
+            registry = batch.ProcessRegistry()
+            control = batch.BatchControl("abort", 1, 0, progress, registry)
+            with mock.patch.object(registry, "kill_all", new_callable=mock.AsyncMock) as kill_all:
+                action = await control.handle_global_failure("task-1", ["auth"], "authentication failed")
+                kill_all.assert_not_awaited()
             self.assertEqual(action, "abort")
+            self.assertFalse(await control.wait_until_runnable())
             return control, progress.path
 
         control, path = asyncio.run(exercise())

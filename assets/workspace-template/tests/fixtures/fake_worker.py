@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 task, framework = (Path(value) for value in sys.argv[1:3])
@@ -15,6 +16,16 @@ counter.write_text(str(calls))
 if mode != "no-session":
     identity = "different-session" if mode == "changed-session" and calls > 1 else "fixture-session"
     print(json.dumps({"type": "thread.started", "thread_id": identity}), flush=True)
+if mode in {"admission-auth", "admission-healthy"}:
+    ready = task.parent / ("healthy/fixture_calls.json" if mode == "admission-auth" else "admission-stopped")
+    deadline = time.monotonic() + 5
+    while not ready.exists():
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"Synthetic worker did not receive {ready.name}")
+        time.sleep(0.02)
+    if mode == "admission-auth":
+        print(json.dumps({"type": "error", "message": "401 Unauthorized"}), flush=True)
+        raise SystemExit(1)
 if mode in {"fail-first", "changed-session", "no-session"} and calls == 1:
     print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 1, "output_tokens": 1}}))
     raise SystemExit(0)
@@ -59,3 +70,5 @@ if decision.get("deliverable") == "structured" and (decision.get("coder_mode") =
               "open_gaps": [], "evidence_file": "evidence.ndjson"}
     (task / "output/final_report.json").write_text(json.dumps(report))
 print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 10, "output_tokens": 5}}))
+if mode == "valid-nonzero":
+    raise SystemExit(23)

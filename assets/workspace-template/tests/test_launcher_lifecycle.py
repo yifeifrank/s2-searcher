@@ -58,7 +58,7 @@ class LifecycleTests(unittest.TestCase):
                     str(task_root), str(self.workspace), "coder" if coder else "success"]
 
         async def exercise():
-            progress = batch.Progress(self.tasks, ["example"])
+            progress = batch.Progress(self.tasks, [selected_row["task_id"]])
             registry = batch.ProcessRegistry()
             control = batch.BatchControl("abort", 1, 0, progress, registry)
             return await batch.run_one(selected_row, 0, self.framework, self.args, self.tasks,
@@ -149,6 +149,147 @@ class LifecycleTests(unittest.TestCase):
         result = self.run_row()
         self.assertEqual(result["status"], "pass", result)
         self.assertEqual(self.commands, [("synthetic", ""), ("coder", "")])
+
+    def test_valid_files_from_failed_research_do_not_authorize_coder_on_resume(self):
+        self.row["coder_mode"] = "api"
+        first = self.run_row("valid-nonzero")
+        self.assertEqual(first["status"], "fail", first)
+        task = self.tasks / "example"
+        state = json.loads((task / "session_state.json").read_text())
+        self.assertTrue(state["attempts"][-1]["validation_ok"])
+        self.assertEqual(state["attempts"][-1]["returncode"], 23)
+        self.args.resume = True
+        resumed = self.run_row("valid-nonzero")
+        self.assertEqual(resumed["status"], "fail", resumed)
+        self.assertEqual(self.commands, [("synthetic", ""), ("synthetic", "fixture-session")])
+        self.assertFalse((task / "completion_manifest.json").exists())
+
+        recovered = self.run_row()
+        self.assertEqual(recovered["status"], "pass", recovered)
+        self.assertEqual(self.commands[2:], [("synthetic", "fixture-session"), ("coder", "")])
+        verify_completion(task)
+
+    def run_admission_failure(self, *, defer_coder=False):
+        async def exercise():
+            ids = ["auth", "healthy", "queued"]
+            progress = batch.Progress(self.tasks, ids)
+            registry = batch.ProcessRegistry()
+            control = batch.BatchControl("abort", 1, 0, progress, registry)
+            semaphore = asyncio.Semaphore(2)
+            rows = [{**self.row, "task_id": key} for key in ids]
+            if defer_coder:
+                rows[1]["coder_mode"] = "api"
+            tasks = [
+                asyncio.create_task(batch.run_one(
+                    row, index, self.framework, self.args,
+                    self.tasks, semaphore, progress, control, registry,
+                ))
+                for index, row in enumerate(rows)
+            ]
+            try:
+                await asyncio.wait_for(control.abort_event.wait(), 5)
+            finally:
+                # Release the healthy worker only after the actual auth diagnostic
+                # stopped admission. The third row remains queued at that point.
+                (self.tasks / "admission-stopped").touch()
+                results = await asyncio.gather(*tasks)
+                await registry.kill_all()
+            return {item["task_id"]: item for item in results}
+
+        def command(model, task_root, session_ref="", *args, **kwargs):
+            mode = f"admission-{task_root.name}" if task_root.name != "queued" else "success"
+            return [sys.executable, str(ROOT / "tests/fixtures/fake_worker.py"),
+                    str(task_root), str(self.workspace), mode]
+
+        with mock.patch.object(batch, "FRAMEWORK_ROOT", self.workspace), \
+             mock.patch.object(batch, "codex_command", side_effect=command), \
+             mock.patch.object(batch, "api_command", side_effect=AssertionError("Admission stopped")), \
+             contextlib.redirect_stdout(io.StringIO()):
+            return asyncio.run(exercise())
+
+    def test_auth_failure_stops_admission_but_preserves_an_active_worker(self):
+        results = self.run_admission_failure()
+        self.assertEqual(results["auth"]["status"], "fail", results["auth"])
+        self.assertEqual(results["healthy"]["status"], "pass", results["healthy"])
+        self.assertEqual(results["queued"]["status"], "skipped", results["queued"])
+        self.assertFalse((self.tasks / "queued/fixture_calls.json").exists())
+        verify_completion(self.tasks / "healthy")
+
+    def test_verified_research_is_reused_for_deferred_coder(self):
+        results = self.run_admission_failure(defer_coder=True)
+        self.assertEqual(results["healthy"]["status"], "aborted", results["healthy"])
+        task = self.tasks / "healthy"
+        self.assertFalse((task / "completion_manifest.json").exists())
+        self.assertFalse(list(task.glob("coder_api.attempt-*.log")))
+        self.args.resume = True
+        resumed = self.run_row(row={**self.row, "task_id": "healthy", "coder_mode": "api"})
+        self.assertEqual(resumed["status"], "pass", resumed)
+        self.assertEqual(self.commands, [("coder", "")])
+        self.assertFalse((task / "session.attempt-2.log").exists())
+        verify_completion(task)
+
+    def test_newer_unrecorded_worker_log_requires_research_resume(self):
+        results = self.run_admission_failure(defer_coder=True)
+        self.assertEqual(results["healthy"]["status"], "aborted", results["healthy"])
+        task = self.tasks / "healthy"
+        unrecorded = task / "session.attempt-2.log"
+        unrecorded.write_text(
+            json.dumps({"type": "thread.started", "thread_id": "fixture-session"}) + "\n",
+            encoding="utf-8",
+        )
+        self.args.resume = True
+        resumed = self.run_row(row={**self.row, "task_id": "healthy", "coder_mode": "api"})
+        self.assertEqual(resumed["status"], "pass", resumed)
+        self.assertEqual(self.commands, [("synthetic", "fixture-session"), ("coder", "")])
+        self.assertTrue((task / "session.attempt-3.log").exists())
+        verify_completion(task)
+
+    def test_pending_queued_row_keeps_batch_incomplete(self):
+        rows = [{**self.row, "task_id": key} for key in ("finished", "queued")]
+        manifest = self.workspace / "test_manifest.json"
+        manifest.write_text(json.dumps(rows), encoding="utf-8")
+        self.tasks.mkdir(parents=True)
+        self.args.api_failure_mode = "abort"
+        self.args.quota_pause_seconds = 1
+        self.args.quota_max_pause_seconds = 0
+        self.args.max_parallel = 1
+        self.args.progress_interval_sec = 1
+        self.args.retry_manifest = None
+
+        async def run_row(row, index, framework, args, tasks_dir, semaphore, progress, control, *rest):
+            if index == 0:
+                await control.handle_global_failure(row["task_id"], ["auth"], "Synthetic auth diagnostic")
+                status = "pass"
+            else:
+                self.assertFalse(await control.wait_until_runnable())
+                status = "skipped"
+            result = {"task_id": row["task_id"], "status": status, "manifest_index": index}
+            await progress.update_task(row["task_id"], **result)
+            return result
+
+        with mock.patch.object(batch, "run_one", side_effect=run_row), contextlib.redirect_stdout(io.StringIO()):
+            code = asyncio.run(batch.run_prepared_batch(
+                self.args, self.framework, manifest, rows, self.tasks, ["finished", "queued"],
+            ))
+        self.assertEqual(code, 1)
+        progress = json.loads((self.tasks / "batch_progress.json").read_text())
+        summary = json.loads((self.tasks / "batch_summary.json").read_text())
+        self.assertEqual(progress["batch_state"], "incomplete")
+        self.assertEqual(progress["summary"], summary)
+        self.assertEqual(summary["failed"], 0)
+        self.assertEqual(summary["skipped"], 1)
+        self.assertEqual(json.loads(Path(summary["retry_manifest"]).read_text()), [rows[1]])
+
+    def test_codex_app_opt_in_is_part_of_resume_identity(self):
+        with mock.patch.dict(os.environ, {"CODEX_RESEARCH_APPS": "0"}):
+            result = self.run_row()
+        self.assertEqual(result["status"], "pass", result)
+        self.args.resume = True
+        with mock.patch.dict(os.environ, {"CODEX_RESEARCH_APPS": "1"}):
+            result = self.run_row()
+        self.assertEqual(result["status"], "fail", result)
+        self.assertIn("execution settings changed", result["error"])
+        self.assertEqual(len(self.commands), 1)
 
     def test_row_model_override_reaches_worker_and_identity(self):
         self.row["model"] = "another-synthetic-model"

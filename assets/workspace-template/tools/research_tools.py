@@ -224,7 +224,25 @@ def http_text(url: str, *, timeout: int = 30, headers: dict[str, str] | None = N
     request = Request(url, headers=req_headers)
     with _urlopen(request, timeout=timeout) as response:
         content_type = response.headers.get("Content-Type", "")
+        media_type = content_type.partition(";")[0].strip().lower()
+        if media_type and not (
+            media_type.startswith("text/")
+            or media_type in {"application/json", "application/xml", "application/javascript"}
+            or media_type.endswith(("+json", "+xml"))
+        ):
+            raise HTTPResponsePolicyError(
+                f"Unsupported binary/non-text Content-Type {media_type!r}; "
+                "use a text extraction backend before caching evidence"
+            )
         raw_bytes = _read_limited_response(response, limit)
+    # Servers sometimes mislabel binary downloads or omit Content-Type.
+    prefix = raw_bytes[:1024].lstrip()
+    if prefix.startswith((
+        b"%PDF-", b"PK\x03\x04", b"\x89PNG", b"\xff\xd8\xff", b"GIF87a", b"GIF89a", b"\x1f\x8b",
+    )) or re.search(rb"[\x00-\x08\x0e-\x1f]", raw_bytes):
+        raise HTTPResponsePolicyError(
+            "Unsupported binary response body; use a text extraction backend before caching evidence"
+        )
     text = raw_bytes.decode("utf-8", errors="replace")
     return text, content_type
 

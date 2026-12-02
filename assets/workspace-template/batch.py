@@ -17,9 +17,12 @@ import sys
 import time
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit, urlunsplit
 
 from router import route_contract
+from tools.native_search_capture import (
+    bounded_event_records, completed_item, delivered_search_results, native_event_action_and_query, returned_event_id,
+    normalize_native_url as _clean_native_url,
+)
 from tools.task_integrity import batch_directory_lock, prepare_identity, seal_completion, verify_completion
 
 
@@ -32,14 +35,14 @@ TERMINAL_STATUSES = {
 WRITE_RETRY_DELAYS = (0.25, 1.0, 3.0, 5.0)
 CODEX_NATIVE_WORKFLOW = "prompts/workflows/online_agent_codex_native.md"
 NATIVE_CAPTURE_VERSION = "codex-native-search-v1"
+SESSION_STATE_VERSION = "research-session-v1"
 URL_RE = re.compile(r"https?://[^\s<>\]\[\"']+", re.IGNORECASE)
 MARKDOWN_LINK_RE = re.compile(r"\[([^\]]+)\]\((https?://[^\s)]+)\)", re.IGNORECASE)
 
 API_WARNING_PATTERNS: list[tuple[str, str]] = [
     (
         "auth",
-        r"401 Unauthorized|invalid[_ ]api[_ ]key|Missing bearer|authentication required|"
-        r"failed to initialize in-process app-server client|attempt to write a readonly database",
+        r"401 Unauthorized|invalid[_ ]api[_ ]key|Missing bearer|authentication required",
     ),
     ("rate_limit", r"HTTP (?:error|Error):?\s*429|\b429\b.{0,80}rate|rate limit|too many requests"),
     (
@@ -49,7 +52,11 @@ API_WARNING_PATTERNS: list[tuple[str, str]] = [
     ),
     ("server", r"HTTP (?:error|Error):?\s*5\d\d|internal server error|bad gateway|service unavailable|gateway timeout"),
     ("network", r"stream disconnected|error sending request|failed to connect|connection refused|connection reset|dns|name resolution"),
-    ("runtime", r"\bpanic\b|failed to initialize|No such file or directory|Access is denied|os error 5"),
+    (
+        "runtime",
+        r"\bpanic\b|failed to initialize|attempt to write a readonly database|"
+        r"No such file or directory|Access is denied|os error 5",
+    ),
 ]
 GLOBAL_FAILURE_CATEGORIES = {"auth", "quota"}
 
@@ -415,6 +422,13 @@ def codex_command(
         if unsafe_unattended
         else ["--sandbox", "workspace-write", "--ask-for-approval", "never"]
     )
+    # Isolated worker homes otherwise fetch the account's app and plugin metadata.
+    if os.environ.get("CODEX_RESEARCH_APPS") != "1":
+        permissions.extend([
+            "-c", "features.apps=false",
+            "-c", "features.plugins=false",
+            "-c", "features.remote_plugin=false",
+        ])
     common = [
         "--skip-git-repo-check", "--json",
         "-o", str(task_root / "last_message.txt"),
@@ -857,19 +871,6 @@ async def run_process(
 # Codex-native search capture and background source snapshots
 # ---------------------------------------------------------------------------
 
-def _clean_native_url(value: str) -> str:
-    candidate = value.strip().rstrip(".,;:!?)]}")
-    try:
-        parsed = urlsplit(candidate)
-    except ValueError:
-        return ""
-    scheme = parsed.scheme.lower()
-    host = parsed.netloc.lower()
-    if scheme not in {"http", "https"} or not host:
-        return ""
-    return urlunsplit((scheme, host, parsed.path or "/", parsed.query, ""))
-
-
 def _urls_in_value(value: Any) -> set[str]:
     urls: set[str] = set()
     if isinstance(value, str):
@@ -901,14 +902,12 @@ def _native_output_records(output):
     for part in paths:
         if isinstance(part, Path):
             if part.is_file():
-                yield from _bounded_log_records(part)
+                with part.open("rb") as handle:
+                    for line, raw in enumerate(bounded_event_records(handle, EVENT_RECORD_BYTES), 1):
+                        yield part.name, line, raw
         elif part:
-            source = io.BytesIO(part)
-            while raw := source.readline(EVENT_RECORD_BYTES + 2):
-                payload = raw[:-1] if raw.endswith(b"\n") else raw
-                if len(payload) > EVENT_RECORD_BYTES:
-                    raise ValueError("Native output event exceeds RESEARCH_EVENT_RECORD_BYTES")
-                yield raw.decode("utf-8-sig", errors="replace").rstrip("\r\n")
+            for line, raw in enumerate(bounded_event_records(io.BytesIO(part), EVENT_RECORD_BYTES), 1):
+                yield "", line, raw
 
 
 def extract_codex_native_archive(
@@ -918,9 +917,10 @@ def extract_codex_native_archive(
     searches: list[dict[str, Any]] = []
     sources: dict[str, dict[str, Any]] = {}
     titles: dict[str, str] = {}
+    result_count = 0
 
     def check_budget() -> None:
-        if len(searches) + len(sources) + len(titles) > EVENT_CHILD_LIMIT:
+        if len(searches) + len(sources) + len(titles) + result_count > EVENT_CHILD_LIMIT:
             raise ValueError("Native capture metadata item limit exceeded")
         if len(json.dumps([searches, sources, titles], ensure_ascii=False).encode("utf-8")) > EVENT_RECORD_BYTES:
             raise ValueError("Native capture metadata exceeds RESEARCH_EVENT_RECORD_BYTES")
@@ -943,47 +943,35 @@ def extract_codex_native_archive(
         if event_id and event_id not in row["search_event_ids"]:
             row["search_event_ids"].append(event_id)
 
-    for line_number, raw in enumerate(_native_output_records(output), 1):
-        try:
-            event = json.loads(raw)
-        except (json.JSONDecodeError, TypeError):
-            continue
-        if not isinstance(event, dict) or event.get("type") != "item.completed":
-            continue
-        item = event.get("item")
-        if not isinstance(item, dict):
+    for line_number, (event_log, event_line, raw) in enumerate(_native_output_records(output), 1):
+        item = completed_item(raw)
+        if item is None:
             continue
         item_type = str(item.get("type", ""))
         event_id = str(item.get("id") or f"line-{line_number}")
         if item_type == "web_search":
-            action = item.get("action") if isinstance(item.get("action"), dict) else {}
-            action_name = str(action.get("type") or item.get("action_type") or "other")
-            query_value = (
-                action.get("queries")
-                or item.get("queries")
-                or action.get("query")
-                or item.get("query")
-                or ""
-            )
-            query = (
-                " | ".join(str(part) for part in query_value)
-                if isinstance(query_value, list)
-                else str(query_value)
-            )
-            if action_name == "other" and _clean_native_url(str(item.get("query", ""))):
-                action_name = "open_page"
-            elif action_name not in {"search", "open_page", "find_in_page", "other"}:
-                action_name = "other"
+            action_name, query = native_event_action_and_query(item)
             event_urls = sorted(_urls_in_value(item))
-            searches.append(
-                {
-                    "capture_version": NATIVE_CAPTURE_VERSION,
+            remaining = EVENT_CHILD_LIMIT - len(searches) - len(sources) - len(titles) - result_count - 1
+            returned = delivered_search_results(item, remaining)
+            result_count += len(returned)
+            row = {
+                "capture_version": NATIVE_CAPTURE_VERSION,
+                "event_id": event_id,
+                "action": action_name,
+                "query": query,
+                "urls": event_urls,
+            }
+            if returned:
+                event_id = returned_event_id(item, event_log, event_line)
+                row.update({
                     "event_id": event_id,
-                    "action": action_name,
-                    "query": query,
-                    "urls": event_urls,
-                }
-            )
+                    "event_log": event_log or None,
+                    "event_line": event_line,
+                    "event_sha256": hashlib.sha256(raw).hexdigest(),
+                    "returned_results": returned,
+                })
+            searches.append(row)
             for url in event_urls:
                 observe(url, "native_search_event", event_id)
         elif item_type == "agent_message":
@@ -1454,17 +1442,42 @@ def validate_stage(task_root: Path, stage: str) -> tuple[bool, str]:
     return result.returncode == 0, result.stdout
 
 
-def load_session_ref(task_root: Path, runtime: str) -> str:
+def load_session_state(task_root: Path, runtime: str) -> dict[str, Any]:
     path = task_root / "session_state.json"
     if not path.is_file():
-        return ""
+        return {}
     try:
         value = json.loads(path.read_text(encoding="utf-8-sig"))
     except (OSError, json.JSONDecodeError):
-        return ""
+        return {}
     if not isinstance(value, dict) or value.get("runtime") != runtime:
-        return ""
-    return str(value.get("session_ref", ""))
+        return {}
+    return value
+
+
+def load_session_ref(task_root: Path, runtime: str) -> str:
+    return str(load_session_state(task_root, runtime).get("session_ref") or "")
+
+
+def completed_research_attempt(state: dict[str, Any], attempt_number: int) -> bool:
+    attempts = state.get("attempts")
+    if (
+        state.get("session_state_version") != SESSION_STATE_VERSION
+        or not state.get("session_ref")
+        or attempt_number < 1
+        or not isinstance(attempts, list)
+        or not attempts
+        or not isinstance(attempts[-1], dict)
+    ):
+        return False
+    attempt = attempts[-1]
+    return (
+        attempt.get("attempt") == attempt_number
+        and type(attempt.get("returncode")) is int
+        and attempt["returncode"] == 0
+        and attempt.get("timed_out") is False
+        and attempt.get("validation_ok") is True
+    )
 
 
 def save_session_state(
@@ -1493,7 +1506,7 @@ def save_session_state(
     atomic_json(
         path,
         {
-            "session_state_version": "research-session-v1",
+            "session_state_version": SESSION_STATE_VERSION,
             "runtime": runtime,
             "session_ref": session_ref,
             "updated_at_epoch": time.time(),
@@ -1615,8 +1628,7 @@ class BatchControl:
         self.abort_event.set()
         self.run_gate.set()
         await self.progress.set_batch_state("aborting", abort_reason=self.abort_reason)
-        killed = await self.registry.kill_all()
-        print(f"[ABORT] {message}; terminated {killed} active process tree(s)", flush=True)
+        print(f"[STOP ADMISSION] {message}; allowing active work to finish", flush=True)
 
     async def pause_for_quota(self, task_id: str) -> bool:
         observed_generation = self.pause_generation
@@ -1782,6 +1794,8 @@ async def run_one(
             "coder_api_timeout_sec", "ignore_user_config", "unsafe_unattended", "child_agent_audit",
             "codex_search_mode", "native_archive_mode", "native_retriever_backend", "native_retrieval_timeout_sec",
         )}
+        if args.runtime == "codex" and decision["selected_route"] != "direct_api":
+            execution["codex_research_apps"] = os.environ.get("CODEX_RESEARCH_APPS") == "1"
         execution["providers"] = {key: os.environ.get(key, "") for key in (
             "DIRECT_API_MODEL", "DIRECT_API_BASE_URL", "DIRECT_API_REASONING_EFFORT",
             "EVIDENCE_CODER_MODEL", "EVIDENCE_CODER_BASE_URL", "EVIDENCE_CODER_REASONING_EFFORT",
@@ -1811,7 +1825,7 @@ async def run_one(
                 raise ValueError("A sealed completed attempt is missing its terminal artifact; preserve it and use a fresh tasks directory")
 
         if args.resume and final_artifact.is_file():
-            valid, validation = validate_stage(task_root, final_stage)
+            valid, validation = await asyncio.to_thread(validate_stage, task_root, final_stage)
             if valid and (task_root / "completion_manifest.json").is_file():
                 result = {
                     **_result_base(task_id, index, decision, task_root, started),
@@ -1880,12 +1894,14 @@ async def run_one(
             timed_out = False
             validation = "not run"
             own_global_failure = False
-            session_ref = load_session_ref(task_root, args.runtime) if args.resume else ""
+            session_state = load_session_state(task_root, args.runtime) if args.resume else {}
+            session_ref = str(session_state.get("session_ref") or "")
             research_valid = False
 
             if route == "direct_api":
                 timeout = float(args.direct_api_timeout_sec)
-                while True:
+                final_valid = False
+                while await control.wait_until_runnable():
                     attempt_count += 1
                     returncode, attempt_output, timed_out = await run_process(
                         api_command(task_root), None, timeout, registry,
@@ -1895,31 +1911,39 @@ async def run_one(
                     meta = parse_session_events(attempt_output)
                     warnings = extract_api_warnings(attempt_output, meta, plain_diagnostics=True)
                     categories = warnings["api_failure_categories"]
+                    action = "continue"
                     if categories and not attempt_output.capture_errors:
                         action = await control.handle_global_failure(
                             task_id, categories,
                             f"{task_id} direct API failed in categories {','.join(categories)}",
                         )
                         own_global_failure = action == "abort"
-                        if action == "retry":
-                            continue
-                    valid, validation = validate_stage(task_root, "task") if not timed_out else (False, "direct API timed out")
+                    valid, validation = (
+                        await asyncio.to_thread(validate_stage, task_root, "task")
+                        if not timed_out else (False, "direct API timed out")
+                    )
                     write_log_text(task_root / f"validation.attempt-{attempt_offset + attempt_count}.log", validation)
-                    if returncode == 0 and valid:
+                    final_valid = returncode == 0 and valid
+                    if final_valid:
                         break
+                    if action == "retry" and not timed_out:
+                        continue
                     if timed_out or own_global_failure or attempt_output.capture_errors or attempt_count >= args.retries + 1:
                         break
                 combine_output_logs(sorted(task_root.glob("session.attempt-*.log"), key=lambda path: int(path.stem.rsplit("-", 1)[1])), task_root / "session.log")
-                final_valid = returncode == 0 and validate_stage(task_root, "task")[0]
                 event_meta = parse_session_events(all_output)
                 child_audit = child_agent_audit(decision, event_meta)
             else:
-                # A resumed task may already have a valid research freeze but still need its API coder.
-                research_valid, validation = validate_stage(task_root, agent_stage)
-                if not (args.resume and research_valid):
-                    timeout = float(args.session_timeout_sec or decision["recommended_budgets"]["max_runtime_seconds"])
+                # Revalidate a successful research attempt before reusing it for deferred coding.
+                if completed_research_attempt(session_state, attempt_offset):
+                    research_valid, validation = await asyncio.to_thread(validate_stage, task_root, agent_stage)
+                elif session_ref:
+                    validation = "Latest research worker has no successful launcher receipt"
+                else:
                     validation = "research_report.md or validated research freeze missing"
-                    while True:
+                if not research_valid:
+                    timeout = float(args.session_timeout_sec or decision["recommended_budgets"]["max_runtime_seconds"])
+                    while await control.wait_until_runnable():
                         attempt_count += 1
                         active_prompt = resume_prompt(task_root, validation) if session_ref else prompt
                         command = (
@@ -1957,19 +1981,20 @@ async def run_one(
                             set(api_warnings["api_failure_categories"])
                             | set(research_warnings["research_tool_failure_categories"])
                         )
+                        action = "continue"
                         if categories and not attempt_output.capture_errors:
                             action = await control.handle_global_failure(
                                 task_id, categories,
                                 f"{task_id} agent/research tool failed in categories {','.join(categories)}",
                             )
                             own_global_failure = action == "abort"
-                            if action == "retry" and session_ref:
-                                continue
                         research_valid, validation = (
-                            validate_stage(task_root, agent_stage)
+                            await asyncio.to_thread(validate_stage, task_root, agent_stage)
                             if not timed_out
                             else (False, "agent session timed out")
                         )
+                        if returncode and not timed_out:
+                            validation += f"\nResearch worker exited with code {returncode}"
                         cumulative_meta = parse_session_events(all_output)
                         child_audit = child_agent_audit(decision, cumulative_meta)
                         child_audit_ok = child_audit["child_agent_audit_verified"] or args.child_agent_audit != "enforce"
@@ -1984,6 +2009,8 @@ async def run_one(
                         )
                         if returncode == 0 and research_valid and child_audit_ok:
                             break
+                        if action == "retry" and session_ref and not timed_out:
+                            continue
                         if timed_out or own_global_failure or attempt_output.capture_errors or not session_ref or attempt_count >= args.retries + 1:
                             break
                     combine_output_logs(sorted(task_root.glob("session.attempt-*.log"), key=lambda path: int(path.stem.rsplit("-", 1)[1])), task_root / "session.log")
@@ -1998,7 +2025,9 @@ async def run_one(
 
                 # A valid artifact does not turn a failed process into success or
                 # authorize its optional extraction stage.
-                research_valid = research_valid and returncode == 0 and not timed_out
+                research_valid = (
+                    research_valid and returncode == 0 and not timed_out and not all_output.capture.errors
+                )
                 if not all_output:
                     all_output += read_output_log(task_root / "session.log")
                 event_meta = parse_session_events(all_output)
@@ -2006,7 +2035,7 @@ async def run_one(
                 child_audit_ok = child_audit["child_agent_audit_verified"] or args.child_agent_audit != "enforce"
                 research_valid = research_valid and child_audit_ok
 
-                if research_valid and coder_mode == "api" and not control.abort_event.is_set():
+                if research_valid and coder_mode == "api" and await control.wait_until_runnable():
                     # The optional coder is deliberately one model request, not an
                     # agent or a conversational correction loop. A failed call is
                     # left for an explicit batch retry/resume.
@@ -2026,7 +2055,7 @@ async def run_one(
                         )
                         own_global_failure = action == "abort"
                     final_valid, validation = (
-                        validate_stage(task_root, "task")
+                        await asyncio.to_thread(validate_stage, task_root, "task")
                         if not coder_timed_out
                         else (False, "evidence coder API timed out")
                     )
@@ -2067,7 +2096,7 @@ async def run_one(
                 status = "timeout"
             elif control.abort_event.is_set() and not own_global_failure and not final_valid:
                 status = "aborted"
-                validation = str(control.abort_reason.get("message", "batch aborted"))
+                validation += "\nBatch admission stopped: " + str(control.abort_reason.get("message", "batch aborted"))
             else:
                 status = "pass" if returncode == 0 and final_valid else "fail"
             write_log_text(task_root / "validation.log", validation)
@@ -2236,12 +2265,6 @@ async def run_prepared_batch(args, framework, manifest, rows, tasks_dir, task_id
         await registry.kill_all()
 
     summary = build_summary(args, results, manifest)
-    await progress.set_batch_state(
-        "complete" if not (summary["failed"] or summary["timed_out"] or summary["aborted"]) else "incomplete",
-        summary=summary,
-    )
-    atomic_json(tasks_dir / "batch_results.json", results)
-    atomic_json(tasks_dir / "batch_summary.json", summary)
     pending = retry_rows(rows, results)
     retry_path = (
         Path(args.retry_manifest).expanduser().resolve()
@@ -2251,7 +2274,9 @@ async def run_prepared_batch(args, framework, manifest, rows, tasks_dir, task_id
     if pending:
         write_retry_manifest(retry_path, pending)
         summary["retry_manifest"] = str(retry_path)
-        atomic_json(tasks_dir / "batch_summary.json", summary)
+    atomic_json(tasks_dir / "batch_results.json", results)
+    atomic_json(tasks_dir / "batch_summary.json", summary)
+    await progress.set_batch_state("incomplete" if pending else "complete", summary=summary)
     print(json.dumps(summary, indent=2), flush=True)
     return 1 if pending else 0
 
@@ -2291,7 +2316,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--progress-interval-sec", type=float, default=None, help="Heartbeat interval for console and batch_progress.json")
     parser.add_argument(
         "--api-failure-mode", choices=("abort", "pause", "continue"), default=None,
-        help="Quota/auth policy: abort safely by default; pause retries quota but still aborts auth",
+        help="Quota/auth policy: stop admission by default; pause retries quota but still stops admission on auth",
     )
     parser.add_argument("--quota-pause-seconds", type=float, default=900.0, help="Wait before retrying a quota failure in pause mode")
     parser.add_argument("--quota-max-pause-seconds", type=float, default=0.0, help="Maximum cumulative quota wait; 0 means unlimited")

@@ -8,9 +8,9 @@ import json
 import re
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit, urlunsplit
 
 from tools.instruction_contract import extract_codebook
+from tools.native_search_capture import bounded_native_receipt, normalize_native_url, verify_returned_search_results
 from tools.research_tools import validate_quotation
 from tools.task_integrity import prepare_identity
 from router import route_contract
@@ -18,19 +18,6 @@ from router import route_contract
 
 ONLINE_WORKLOG_VERSION = "online-research-v1-20260812"
 CODEX_NATIVE_WORKFLOW = "prompts/workflows/online_agent_codex_native.md"
-
-
-def normalize_native_url(value: str) -> str:
-    candidate = value.strip().rstrip(".,;:!?)]}")
-    try:
-        parsed = urlsplit(candidate)
-    except ValueError:
-        return ""
-    if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
-        return ""
-    return urlunsplit(
-        (parsed.scheme.lower(), parsed.netloc.lower(), parsed.path or "/", parsed.query, "")
-    )
 
 
 class Validation:
@@ -58,17 +45,23 @@ def load_json(path: Path, check: Validation, label: str) -> Any:
         return None
 
 
-def load_ndjson(path: Path, check: Validation, label: str) -> list[dict[str, Any]]:
+def load_ndjson(path: Path, check: Validation, label: str, *, native_task_root: Path | None = None) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     if not path.exists():
         check.errors.append(f"Missing {label}: {path}")
         return rows
-    for number, raw in enumerate(path.read_text(encoding="utf-8-sig", errors="replace").splitlines(), 1):
+    try:
+        text = (path.read_text(encoding="utf-8-sig", errors="replace") if native_task_root is None
+                else bounded_native_receipt(native_task_root, path.name))
+    except (OSError, ValueError) as exc:
+        check.errors.append(f"Cannot read {label}: {exc}")
+        return rows
+    for number, raw in enumerate(text.split("\n"), 1):
         if not raw.strip():
             continue
         try:
             item = json.loads(raw)
-        except json.JSONDecodeError as exc:
+        except (json.JSONDecodeError, RecursionError) as exc:
             check.errors.append(f"Invalid {label} JSON on line {number}: {exc}")
             continue
         if not isinstance(item, dict):
@@ -130,6 +123,7 @@ def project_check(root: Path) -> None:
         "schemas/evidence_record.schema.json",
         "schemas/searcher_worklog.schema.json",
         "tools/task_integrity.py",
+        "tools/native_search_capture.py",
         "tools/research_tools.py",
         "tools/local_ingest.py",
         "tools/instruction_contract.py",
@@ -433,12 +427,18 @@ def validate_online_research(
             task_root / "cache" / "native_searches.ndjson",
             check,
             "native search metadata",
+            native_task_root=task_root,
         )
         native_sources = load_ndjson(
             task_root / "cache" / "native_sources.ndjson",
             check,
             "native source metadata",
+            native_task_root=task_root,
         )
+        try:
+            verify_returned_search_results(task_root, native_searches)
+        except (OSError, ValueError, RecursionError) as exc:
+            check.errors.append(str(exc))
         searches = sum(row.get("action") == "search" for row in native_searches)
         check.require(bool(native_sources), "Codex-native research must expose at least one source URL")
         seen_urls: set[str] = set()
@@ -456,6 +456,12 @@ def validate_online_research(
             if normalized_url:
                 seen_urls.add(normalized_url)
             snapshot = row.get("snapshot")
+            if "snapshot" in row:
+                status = snapshot.get("status") if isinstance(snapshot, dict) else None
+                check.require(
+                    isinstance(status, str) and status in {"not_requested", "success", "error"},
+                    f"Native source row {position} has an invalid snapshot receipt",
+                )
             if isinstance(snapshot, dict) and snapshot.get("status") == "success":
                 relative = str(snapshot.get("markdown_path", "")).replace("\\", "/")
                 check.require(bool(relative), f"Native source row {position} snapshot has no markdown_path")

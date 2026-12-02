@@ -19,9 +19,9 @@ Agent routes terminate at a validated evidence freeze and `research_report.md`. 
 
 ## Evidence tools
 
-For provider-backed online work, use only the project research-tools workflow for search, retrieval, caching, and line archival. Direct browser or MCP search bypasses that evidence contract.
+For provider-backed online work, use the project research-tools workflow for search, retrieval, caching, and line archival. Keep online evidence in the task archive. Import a saved external result only when the selected workflow expressly permits it and record its actual provenance.
 
-When `route_decision.json` names `prompts/workflows/online_agent_codex_native.md`, use Codex native web search instead. Do not call the project search, retrieve, or archive commands for those native web sources. Cite original URLs normally; the launcher captures observable search metadata and cited URLs, optionally snapshots them through a background retriever, finalizes mechanical worklog fields, and validates after the session exits.
+When `route_decision.json` names `prompts/workflows/online_agent_codex_native.md`, use Codex native web search and cite original URLs. The launcher captures observable search metadata, cited URLs and any structured results exposed in completed search events. It can also snapshot pages through a background retriever. The launcher finalizes mechanical worklog fields and validates after the session exits.
 
 For local work, inspect the fixed collection with `rg` and bounded reads, then use `tools/local_ingest.py` to create stable cached pages. Archive supporting cached line ranges with `tools/research_tools.py`.
 

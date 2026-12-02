@@ -1,9 +1,11 @@
 ---
 name: research-tools
-description: Use for every task-pack web search, webpage retrieval, cache write, research audit entry, and evidence archive operation. Always use this workflow for online evidence; do not substitute browser or MCP search that bypasses the archive.
+description: Use for provider-backed task-pack research, local source ingestion, archive work, and explicitly authorized external result imports. Read the active route before selecting evidence tools.
 ---
 
 # Research Tools
+
+Read the task's `route_decision.json`. For `online_agent_codex_native.md`, use Codex native web search and cite original URLs. The launcher captures its observable results and handles archival. Follow that workflow's evidence instructions. For a local route, use the fixed collection and the ingestion and archival commands below.
 
 Use the project implementation at `tools/research_tools.py`:
 
@@ -14,6 +16,14 @@ python3 tools/research_tools.py --task-root <TASK_WORKSPACE> library-search --qu
 python3 tools/research_tools.py --task-root <TASK_WORKSPACE> retrieve --url "<URL>"
 python3 tools/research_tools.py --task-root <TASK_WORKSPACE> archive --payload-path "<PAYLOAD.json>"
 ```
+
+When the active workflow expressly permits importing externally delivered search results, save the original result array or an object containing it, then record the actual query and backend:
+
+```bash
+python3 tools/research_tools.py --task-root <TASK_WORKSPACE> record-search --query "<QUERY>" --backend "<BACKEND>" --results-path "<RESULTS.json>"
+```
+
+The import preserves the saved result and its provenance. The result may contain only leads or excerpts. Retrieve independent source text where the workflow requires it, and keep access failures and unavailable text explicit. Direct navigation has no search query to record.
 
 For a fixed local collection, materialize text-like files separately:
 

@@ -39,6 +39,7 @@ The online route uses one persistent research session. It does not create a supe
 The default is designed to be useful without granting unrestricted host access:
 
 - Codex runs with `workspace-write`, outbound network access, and no approval escalation. It can write inside the generated project; out-of-scope filesystem writes are denied.
+- Codex workers disable account app and plugin discovery by default. Native web search stays available. Set `CODEX_RESEARCH_APPS=1` before preparing a task if it needs an approved app or plugin.
 - Claude Code enables its Bash sandbox, fails closed when sandboxing is unavailable, uses `dontAsk`, blocks child agents and `.env` reads through built-in tools, and pre-allows the bundled research-service domains.
 - The batch launcher does not use either session's permission-bypass flag by default.
 
@@ -72,7 +73,13 @@ ln -s /absolute/path/to/s2-searcher \
   ~/.codex/skills/s2-searcher
 ```
 
-For Claude Code, install the same directory under `~/.claude/skills/s2-searcher`. Reload the session after installation. Existing users should rename an old `research-workspace-builder` installation directory to `s2-searcher` after updating; GitHub redirects the former repository URL, but local skill discovery may depend on the directory name.
+For Claude Code, install the same directory under `~/.claude/skills/s2-searcher`. Reload the session after installation. Use this repository for new S² Searcher installations. If you have a locally maintained `research-workspace-builder` installation, install S² separately and select it by name. A local builder may contain later fixes or project-specific changes. Use its existing copy for workspaces pinned to it.
+
+### Reconcile local builder changes
+
+Start with safeguards that can be checked on both acquisition paths. This version disables app and plugin discovery by default, stops starting model workers, retries, and optional model coding after an authentication or configured quota stop while allowing active work and its snapshot retrieval to finish, and rejects binary downloads in the text retrieval path. It keeps the existing evidence requirements and identity checks.
+
+Treat changes to acceptance and resume policy as a separate upgrade. Some local v0.3 builder copies distinguish format acceptance from provenance audit, use format as the default for new tasks, support explicit strict acceptance, and retain strict defaults for older contracts. Before adopting that policy here, verify all three paths on native and provider evidence, along with sealed completion and resume for older task identities. Verify separately that a stalled optional API coder leaves research capacity available before adopting independent coder limits. Apply this work to a fresh scaffold first. Existing pinned workspaces need their original launcher to resume or a versioned successor with compatible readers.
 
 ## Start with one prompt
 

@@ -13,7 +13,7 @@ Read the complete combined Markdown. Write all task artifacts inside the supplie
 - `local_agent` uses the fixed local collection and must not add web evidence.
 - For `online_agent`, the standalone Claude session owns the complete online research workflow and launches no subagent.
 
-For online research, use the project `research-tools` skill exclusively so every search, retrieval, cached page, and citation is auditable. For local documents, use `rg` and bounded reads, ingest relevant text with `tools/local_ingest.py`, and archive exact cached line ranges.
+For Claude online research, use the project `research-tools` skill for search, retrieval, caching, and line archival. Use external result imports only when the selected workflow expressly permits them and record their actual provenance. For local documents, use `rg` and bounded reads, ingest relevant text with `tools/local_ingest.py`, and archive exact cached line ranges.
 
 Local and online research must write `research_report.md` and freeze the evidence inventory. Finish only after:
 

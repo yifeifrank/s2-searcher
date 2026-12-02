@@ -149,6 +149,30 @@ class HTTPBoundsTests(unittest.TestCase):
             self.assertEqual(research_tools.http_text("https://example.invalid/"), ("text", ""))
         self.assertTrue(response.closed)
 
+    def test_binary_response_is_rejected_before_lossy_decoding(self) -> None:
+        for media_type, body, reason in (
+            ("application/pdf", b"%PDF-1.7\n", "Content-Type"),
+            ("text/plain", b" %PDF-1.7\n", "response body"),
+            ("", b"%PDF-1.7\n", "response body"),
+            ("text/html", b"data\x00file", "response body"),
+        ):
+            with self.subTest(media_type=media_type, body=body):
+                headers = {"Content-Type": media_type} if media_type else {}
+                response = FakeResponse(body, headers)
+                with patch.object(research_tools, "_urlopen", return_value=response):
+                    with self.assertRaisesRegex(research_tools.HTTPResponsePolicyError, reason):
+                        research_tools.http_text("https://example.invalid/document")
+                self.assertTrue(response.closed)
+                if media_type == "application/pdf":
+                    self.assertEqual(response.position, 0)
+
+    def test_non_english_text_is_preserved(self) -> None:
+        body = "Citations\n地方治理\n"
+        content_type = "text/plain; charset=utf-8"
+        response = FakeResponse(body.encode("utf-8"), {"Content-Type": content_type})
+        with patch.object(research_tools, "_urlopen", return_value=response):
+            self.assertEqual(research_tools.http_text("https://example.invalid/text"), (body, content_type))
+
     def test_http_error_body_closed_without_reading(self) -> None:
         for helper in (research_tools.http_text, research_tools.http_json):
             with self.subTest(helper=helper.__name__):
