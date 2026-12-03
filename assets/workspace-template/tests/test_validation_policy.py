@@ -70,6 +70,37 @@ class ValidationPolicyTests(CoreFixture):
         (self.task / "searcher_worklog.json").write_text(json.dumps(worklog))
         validate.research_check(self.task)
 
+    def test_worklog_tolerance_preserves_legacy_and_terminal_checks(self):
+        self.prepare()
+        todo = {"id": "T01", "category": "source", "objective": "Verify", "status": "completed",
+                "attempts": 4, "evidence_refs": [], "notes": ""}
+        worklog = {
+            "contract_version": validate.ONLINE_WORKLOG_VERSION, "status": "completed",
+            "subject": "Example", "task_id": self.contract["task_id"], "objective": "Verify",
+            "todo": [todo], "search_iterations": [], "search_call_count": 0, "open_gaps": [],
+            "frozen_pages": [], "frozen_page_count": 0, "evidence_count": 0, "completed_at": "2026-11-06",
+        }
+
+        def errors(*, legacy=False):
+            check = validate.Validation()
+            validate.audit_online_worklog(self.task, worklog, check, legacy=legacy)
+            return check.errors
+
+        self.assertEqual(errors(), [])
+        legacy_errors = errors(legacy=True)
+        for message in ("not complete", "not terminal", "exceeds three attempts"):
+            self.assertTrue(any(message in error for error in legacy_errors))
+        todo["status"] = "in_progress"
+        self.assertTrue(any("not terminal" in error for error in errors()))
+        todo["status"] = "blocked"
+        self.assertTrue(any("open_gaps" in error for error in errors()))
+        worklog["open_gaps"] = ["Unavailable"]
+        self.assertEqual(errors(), [])
+        for value in (-1, 1.5, True):
+            with self.subTest(attempts=value):
+                todo["attempts"] = value
+                self.assertTrue(errors())
+
     def test_native_format_rejects_tampered_returned_results(self):
         self.contract["routing"]["requested_route"] = "online_agent"
         self.decision = route_contract(self.contract, self.framework)

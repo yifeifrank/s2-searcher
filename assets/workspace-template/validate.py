@@ -484,13 +484,16 @@ def audit_online_worklog(
             for heading in ("# Research Plan:", "## Objective", "## Steps", "## Todo", "## Expected Gaps"):
                 check.require(heading in plan, f"plan.md missing heading: {heading}")
     check.require(worklog["contract_version"] == ONLINE_WORKLOG_VERSION, "Online research worklog version mismatch")
-    check.require(worklog["status"] == "complete", "Online research worklog is not complete")
+    completed = {"complete"} if legacy else {"complete", "completed"}
+    check.require(worklog["status"] in completed, "Online research worklog is not complete")
     todo_ids = [todo["id"] for todo in worklog["todo"]]
     check.require(len(todo_ids) == len(set(todo_ids)), "Online-research todo IDs are not unique")
     for todo in worklog["todo"]:
         status = todo["status"]
         todo_id = todo["id"]
-        check.require(status in {"complete", "blocked", "not_applicable"}, f"Todo {todo_id} is not terminal")
+        check.require(status in completed or status in {"blocked", "not_applicable"}, f"Todo {todo_id} is not terminal")
+        if legacy:
+            check.require(todo["attempts"] <= 3, f"Legacy todo {todo_id} exceeds three attempts")
         if status == "blocked":
             check.require(bool(worklog["open_gaps"]), "Blocked todos exist but open_gaps is empty")
             if legacy:

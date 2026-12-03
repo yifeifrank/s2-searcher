@@ -66,7 +66,7 @@ Use contract version `online-research-v1-20260812` and this stable shape:
 
 Allowed todo statuses are `pending`, `in_progress`, `complete`, `blocked`, and `not_applicable`. Every meaningful research iteration appends an object with `iteration`, `todo_ids`, `query_summary`, `outcome`, `new_cache_pages`, and `new_evidence_records`. The last two are non-negative integer counts, never filename or reference arrays. Put useful cache and evidence identifiers in `outcome` or `evidence_refs`.
 
-Increment a todo's `attempts` for materially different approaches, up to three. Once useful avenues are exhausted, mark the todo `blocked` and record the reason in `open_gaps`. Legacy tasks require exactly three unsuccessful attempts for a blocked todo. Other tasks may report a gap after fewer attempts.
+Record the actual number of materially different approaches for each todo. Stay within the task's search budget. For legacy tasks, stop after at most three attempts per todo. Once useful avenues are exhausted, mark the todo `blocked` and record the reason in `open_gaps`. Legacy tasks require exactly three unsuccessful attempts for a blocked todo. Other tasks may report a gap after fewer attempts.
 
 Keep `search_call_count` equal to the exact number of `action: search` records in `cache/research_log.ndjson`, including failed calls. It must remain within the task contract's `max_search_calls`. Treat that value as a ceiling, not a target: stop early when the coverage todos are resolved, but use the available allowance when ambiguity, conflict, multilingual discovery, or source dispersion genuinely requires it.
 

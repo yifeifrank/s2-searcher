@@ -69,7 +69,7 @@ Use contract version `online-research-v1-20260812` and the existing worklog shap
 
 Update the todo and append one `search_iterations` entry after each meaningful research phase, not after every native tool action. A meaningful phase pursues one or more coverage goals through related searches and source reading. Each entry keeps the existing fields: `iteration`, `todo_ids`, `query_summary`, `outcome`, `new_cache_pages`, and `new_evidence_records`. Leave the two `new_*` values at `0`; the launcher, not the agent, owns archival counts. Put useful source URLs in todo `evidence_refs` when they support a completed coverage goal.
 
-Increment a todo's `attempts` for materially different search phases, up to three. If useful approaches are exhausted early, mark the todo `blocked` and record the reason in `open_gaps`. If the contract omits `validation_policy`, use the legacy protocol with exactly three unsuccessful attempts for blocked todos and consecutive iteration numbers.
+Record the actual number of materially different search phases for each todo. Stay within the task's search budget. For legacy tasks, stop after at most three attempts per todo. If useful approaches are exhausted early, mark the todo `blocked` and record the reason in `open_gaps`. If the contract omits `validation_policy`, use the legacy protocol with exactly three unsuccessful attempts for blocked todos and consecutive iteration numbers.
 
 ## Research strategy
 
