@@ -11,6 +11,7 @@ from typing import Any
 from tools.immutable_storage import contained, readonly
 from tools.instruction_contract import extract_codebook
 from tools.native_search_capture import bounded_native_receipt, normalize_native_url, verify_returned_search_results
+from tools.search_selection import SELECTION_FILE, archived_search_excerpts
 from tools.pdf_ingest import PDF_BACKEND, TEXT_START_LINE, verify_original
 from tools.research_tools import validate_quotation, verify_capture_metadata
 from tools.task_integrity import INPUT_VERSION, LEGACY_INPUT_VERSION, prepare_identity, sha256, stable_contract, verify_completion
@@ -590,6 +591,7 @@ def research_check(task_root: Path, *, audit: bool = False, historical_replay: b
         if route == "online_agent":
             validate_online_research(task_root, contract, evidence, pages, check,
                                      native_capture=native_capture, report=report, strict=strict)
+    validate_search_selections(task_root, native_capture, check)
     check.finish(acceptance_message("research report format accepted", strict=strict, native_capture=native_capture))
 
 
@@ -640,7 +642,16 @@ def task_check(task_root: Path, *, audit: bool = False) -> None:
         if decision.get("selected_route") == "online_agent":
             validate_online_research(task_root, contract, evidence, pages, check,
                                      native_capture=native_capture, report=research_report, strict=strict)
+    validate_search_selections(task_root, native_capture, check)
     check.finish(acceptance_message("output schema accepted", strict=strict, native_capture=native_capture))
+
+
+def validate_search_selections(task_root: Path, native_capture: bool, check: Validation) -> None:
+    if not check.errors and (task_root / SELECTION_FILE).exists():
+        try:
+            archived_search_excerpts(task_root, native_capture)
+        except (OSError, ValueError, RuntimeError, KeyError, TypeError) as exc:
+            check.errors.append(f"Invalid archived search snippet: {exc}")
 
 
 def acceptance_message(message: str, *, strict: bool, native_capture: bool) -> str:

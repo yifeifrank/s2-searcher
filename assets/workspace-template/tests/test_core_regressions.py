@@ -272,6 +272,27 @@ class EvidenceTests(CoreFixture):
         self.assertEqual(row["action"], "search")
         self.assertEqual(hashlib.sha256((self.task / row["capture_path"]).read_bytes()).hexdigest(), row["capture_sha256"])
 
+    def test_provider_snippet_is_selected_from_verified_search_capture(self):
+        from tools.search_selection import archived_search_excerpts, SELECTION_FILE
+        paths = self.paths()
+        url = "https://example.test/a"
+        args = argparse.Namespace(task_root=str(self.task), search_intent=None, query="Alpha",
+                                  backend="fixture", num_results=2)
+        results = [{"url": url, "snippet": "Prefix. Appointed in 2018. More text."},
+                   {"url": url, "snippet": "An unselected lead."}]
+        with mock.patch.object(rt, "task_paths", return_value=paths), mock.patch.object(rt, "search_backend", return_value=results):
+            rt.command_search(args)
+        self.assertEqual(archived_search_excerpts(self.task, False), [])
+        selection = self.task / SELECTION_FILE
+        selection.write_text(json.dumps([{"source_url": url, "text": "Appointed in 2018."}]))
+        (_, row), = archived_search_excerpts(self.task, False)
+        self.assertEqual((row["archived_text"], row["content_kind"]), ("Appointed in 2018.", "search_result_excerpt"))
+        capture = self.task / row["search_provenance"][0]["capture_path"]
+        capture.chmod(0o600)
+        capture.write_text("[]")
+        with self.assertRaisesRegex(ValueError, "hash"):
+            archived_search_excerpts(self.task, False)
+
     def test_recovered_backend_quota_does_not_abort_batch(self):
         paths = self.paths()
         args = argparse.Namespace(task_root=str(self.task), search_intent=None, query="Alpha",

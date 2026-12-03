@@ -156,7 +156,7 @@ def completion_files(task_root: Path, *, legacy: bool = False) -> dict[str, str]
     paths = task_root.rglob("*") if legacy else (
         task_root / relative for relative in (
             "task_contract.json", "route_decision.json", "input_identity.json",
-            "research_report.md", "output/final_report.json",
+            "research_report.md", "output/final_report.json", "archived_search_snippets.json",
         )
     )
     for path in sorted(paths):

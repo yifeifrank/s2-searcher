@@ -74,6 +74,7 @@ assets/workspace-template/tools/native_search_capture.py
 assets/workspace-template/tools/pdf_ingest.py
 assets/workspace-template/tools/provider_smoke_check.py
 assets/workspace-template/tools/research_tools.py
+assets/workspace-template/tools/search_selection.py
 assets/workspace-template/tools/task_integrity.py
 assets/workspace-template/validate.py
 docs/getting-started.md

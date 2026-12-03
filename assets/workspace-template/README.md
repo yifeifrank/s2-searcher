@@ -158,6 +158,16 @@ For Codex-native search, no agent archival command is required. The launcher cre
 
 Native source metadata is required. Background snapshots default to Jina and are best effort; they happen after the model turn, so the current Codex session can rely on its optimized native-search context rather than rereading local copies. Visible original URLs in `research_report.md` are automatically merged into the source record. Native mode does not invent line citations for content the launcher cannot observe.
 
+### Archive a selected search result
+
+For native or provider searches, save the snippets you want to use in the task’s optional `archived_search_snippets.json` file. Copy the exact relevant words and their result URL. For example:
+
+```json
+[{"source_url": "https://example.org/register", "text": "appointed in 2018"}]
+```
+
+Validation matches the passage against the recorded search return from that URL. The extractor receives the selected words as a search-result excerpt with a link to the saved event or provider capture. Page retrieval can fail independently. An omitted or empty selection includes no search snippets in the evidence list. If the selection exceeds the request budget, coding stops before making an API call. The existing page archive still uses cached line ranges.
+
 ### Replay historical native returns offline
 
 Run this command from the generated workspace or use its absolute tool path. Supply the original task and the specific raw Codex JSONL files that belong to it. The result is a new JSON receipt outside the task workspace. Choose an existing directory restricted to your account. On Unix, a private directory has mode `0700` and the command creates the receipt with mode `0600`. On Windows, use a directory whose access permissions restrict it to your account.
@@ -180,10 +190,11 @@ To explicitly request one API coding call on a reviewed receipt, use the origina
 python3 api_coder.py --task-root <original-task> \
   --historical-replay <reviewed-replay-receipt.json> \
   --historical-transcript <first-raw-transcript.jsonl> --historical-transcript <second-raw-transcript.jsonl> \
+  --replay-selection <selected-replay-snippets.json> \
   --historical-prior-coder-request <original-coder-request.json> --replay-output <new-output-directory>
 ```
 
-This mode regenerates the receipt from the supplied inputs before coding and creates a separate request, response, and result. Unix output directories are owner-only. On Windows, select a parent with a private ACL. The original sealed task stays intact. The coder receives one `archived_evidence` list with archived page or PDF passages and source-attributed search excerpts. A passage already covered by verified text from the same source carries both provenances. Metadata-only results and unsegmented historical tool outputs stay in their receipts.
+The optional `--replay-selection` file uses the same URL and text format to select additional passages from the historical receipt. Omitting it passes only the original task’s archived evidence. This mode regenerates the receipt from the supplied inputs before coding and creates a separate request, response, and result. Unix output directories are owner-only. On Windows, select a parent with a private ACL. The original sealed task stays intact. The coder receives one `archived_evidence` list with archived page or PDF passages and source-attributed search excerpts. A passage already covered by verified text from the same source carries both provenances. Metadata-only results and unsegmented historical tool outputs stay in their receipts.
 
 ### Provider and local evidence
 

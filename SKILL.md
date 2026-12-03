@@ -160,6 +160,8 @@ The launchers must not bypass these protections by default. `--unsafe-unattended
 
 ## Cross-session consistency
 
+Researchers can intentionally archive a search snippet by saving its URL and exact text in the task’s `archived_search_snippets.json`. Preserve it as search-result evidence, including when the source page is unavailable. The extractor receives the selected snippets alongside line-cited page evidence.
+
 Treat `prompts/workflows/*.md` as the research behavioral source of truth. The provider and Codex-native online prompts share the substantive search standard but use different acquisition and preservation contracts; `task_instruction.md` dispatches to the exact prompt recorded in the route decision. The standalone Codex or Claude session must execute the selected workflow itself and must not launch child agents. The optional API coding prompt is separate under `prompts/coder/` and must not be registered as an agent.
 
 Read [agent-packaging.md](references/agent-packaging.md) when changing session packaging.

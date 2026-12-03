@@ -121,7 +121,7 @@ python3 tools/research_tools.py --task-root <workspace> retrieve \
   --url "<URL>" [--backend <backend>] [--timeout 30] [--force-refresh]
 ```
 
-The command first reuses task-local or global cache content unless `--force-refresh` is supplied. Record the returned `cache_key` and `markdown_path`, then inspect the complete cached Markdown under `cache/pages/`. Do not treat a search-result snippet as final evidence. Use `--force-refresh` only when a cached page is stale or demonstrably defective. Prioritize primary and authoritative sources, while retaining credible secondary sources when they materially fill a gap.
+The command first reuses task-local or global cache content unless `--force-refresh` is supplied. Record the returned `cache_key` and `markdown_path`, then inspect the complete cached Markdown under `cache/pages/`. When a search snippet itself supports a finding, add its source URL and verbatim passage to the task’s `archived_search_snippets.json` array as an object with `source_url` and `text`. This archives search-result evidence even if retrieval fails. Cite page lines only for inspected pages. Use `--force-refresh` only when a cached page is stale or demonstrably defective. Prioritize primary and authoritative sources, while retaining credible secondary sources when they materially fill a gap.
 
 When an authorized retrieval tool delivers a selected PDF as a file inside the task workspace, use `inputs/documents/PDF_EVIDENCE.md` to extract and archive physical pages. Record the original URL, retrieval tool and time. The PDF adapter reads the delivered file and performs no search or download.
 

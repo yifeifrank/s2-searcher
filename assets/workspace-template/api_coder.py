@@ -13,28 +13,13 @@ from typing import Any
 
 from direct_api import load_env, load_object, parse_json_output, resolve_input
 from tools.instruction_contract import extract_codebook
-from tools.native_search_capture import bounded_native_receipt, normalize_native_url
+from tools.native_search_capture import normalize_native_url
+from tools.search_selection import archived_search_excerpts, load_ndjson, select_search_excerpts
 
-
-SEARCH_CODER_CONTEXT_CHARACTERS = 40000
 
 
 def now() -> str:
     return datetime.now(timezone.utc).isoformat()
-
-
-def load_ndjson(path: Path, *, native_task_root: Path | None = None) -> list[dict[str, Any]]:
-    text = (path.read_text(encoding="utf-8-sig", errors="replace") if native_task_root is None
-            else bounded_native_receipt(native_task_root, path.name))
-    rows: list[dict[str, Any]] = []
-    for raw in text.split("\n"):
-        if not raw.strip():
-            continue
-        value = json.loads(raw)
-        if not isinstance(value, dict):
-            raise RuntimeError(f"NDJSON row is not an object: {path}")
-        rows.append(value)
-    return rows
 
 
 def archived_evidence(task_root: Path) -> list[dict[str, Any]]:
@@ -79,40 +64,6 @@ def archived_evidence(task_root: Path) -> list[dict[str, Any]]:
         else:
             previous.setdefault("additional_archive_locators", []).append(metadata)
     return materialized
-
-
-def native_search_excerpts(task_root: Path) -> list[tuple[bool, dict[str, Any]]]:
-    """Prepare attributable text from the replay-verified native receipt."""
-    cache = task_root / "cache"
-    searches = load_ndjson(cache / "native_searches.ndjson", native_task_root=task_root)
-    sources = {
-        row["url"]: row
-        for row in load_ndjson(cache / "native_sources.ndjson", native_task_root=task_root)
-    }
-    candidates = []
-    for search in searches:
-        for returned in search.get("returned_results", []):
-            if not returned.get("source_url"):
-                continue
-            source = sources.get(returned.get("source_url"), {})
-            provenance = {
-                "kind": "codex_native_event",
-                **{key: value for key, value in returned.items() if key != "returned_text"},
-                "event_id": search["event_id"],
-                "event_log": search["event_log"],
-                "event_line": search["event_line"],
-                "event_sha256": search["event_sha256"],
-                "event_action": search["action"],
-                "snapshot_status": source.get("snapshot", {}).get("status", "unknown"),
-            }
-            for field, text in returned["returned_text"].items():
-                candidates.append((bool(source.get("used_in_report")), {
-                    "source_url": returned.get("source_url"),
-                    "content_kind": "search_result_excerpt",
-                    "archived_text": text,
-                    "search_provenance": [{**provenance, "text_field": field}],
-                }))
-    return candidates
 
 
 def historical_search_excerpts(replay: dict[str, Any]) -> list[tuple[bool, dict[str, Any]]]:
@@ -185,10 +136,11 @@ def execute(
     historical_replay: Path | None = None,
     historical_transcripts: list[Path] | None = None,
     historical_prior_coder_request: Path | None = None,
+    replay_selection: Path | None = None,
     replay_output: Path | None = None,
 ) -> dict[str, Any]:
     if historical_replay is None:
-        if replay_output is not None or historical_transcripts or historical_prior_coder_request is not None:
+        if replay_output is not None or historical_transcripts or historical_prior_coder_request is not None or replay_selection is not None:
             raise ValueError("Historical replay options require --historical-replay")
     elif replay_output is None or not historical_transcripts or historical_prior_coder_request is None:
         raise ValueError("Historical coding requires --historical-transcript, --historical-prior-coder-request, and --replay-output")
@@ -260,19 +212,14 @@ def execute(
             f"Frozen coding input is {len(serialized)} characters, exceeding {max_characters}; "
             "refine the archive or configure a larger limit"
         )
-    excerpts = native_search_excerpts(task_root) if native_capture else []
-    if replay is not None:
-        excerpts.extend(historical_search_excerpts(replay))
-    omitted = len(excerpts)
+    excerpts = archived_search_excerpts(task_root, native_capture)
+    if replay is not None and replay_selection is not None:
+        excerpts.extend(select_search_excerpts(replay_selection, historical_search_excerpts(replay)))
     if excerpts:
-        omission_field = "archived_search_passages_omitted"
-        reserve = len(f', "{omission_field}": {omitted}')
-        search_budget = min(SEARCH_CODER_CONTEXT_CHARACTERS, max_characters - len(serialized) - reserve)
-        if search_budget >= 0:
-            omitted = add_search_evidence(evidence, excerpts, search_budget)
-            if omitted:
-                research_context[omission_field] = omitted
-            serialized = json.dumps(research_context, ensure_ascii=False)
+        omitted = add_search_evidence(evidence, excerpts, max_characters - len(serialized))
+        serialized = json.dumps(research_context, ensure_ascii=False)
+        if omitted or len(serialized) > max_characters:
+            raise RuntimeError("Selected search evidence exceeds the coder input budget; revise the selection or increase the limit")
 
     model = os.environ.get("EVIDENCE_CODER_MODEL", "").strip()
     api_key = os.environ.get("EVIDENCE_CODER_API_KEY", "").strip()
@@ -302,8 +249,6 @@ def execute(
         "system": system,
         "input": research_context,
     }
-    if excerpts:
-        request_record["archived_search_passages_omitted"] = omitted
     if replay is not None:
         request_record["historical_replay"] = {key: replay[key] for key in ("receipt_id", "task_binding")}
     (api_dir / "coder_request.json").write_text(
@@ -381,6 +326,7 @@ def main() -> None:
     parser.add_argument("--historical-transcript", type=Path, action="append", help="Original transcript used to build the receipt, in receipt order")
     parser.add_argument("--historical-prior-coder-request", type=Path, help="Original prior request used to build the replay receipt")
     parser.add_argument("--replay-output", type=Path, help="New directory outside the original task for replay outputs")
+    parser.add_argument("--replay-selection", type=Path, help="Explicit URL and text selections from the historical receipt")
     args = parser.parse_args()
     report = execute(
         Path(args.task_root).expanduser().resolve(),
@@ -389,6 +335,7 @@ def main() -> None:
         historical_transcripts=[path.expanduser() for path in args.historical_transcript or ()],
         historical_prior_coder_request=(args.historical_prior_coder_request.expanduser()
                                         if args.historical_prior_coder_request is not None else None),
+        replay_selection=args.replay_selection,
         replay_output=args.replay_output.expanduser() if args.replay_output is not None else None,
     )
     print(json.dumps(report, indent=2, ensure_ascii=False))

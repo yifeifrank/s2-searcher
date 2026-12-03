@@ -877,19 +877,18 @@ def command_search(args: argparse.Namespace) -> int:
     for position, backend in enumerate(backends):
         try:
             results = search_backend(query, args.num_results, backend, hl=hl, gl=gl)
-            payload = {
-                "query": query,
-                "result_count": len(results),
-                "results": results,
-            }
-            log_action(paths, {"action": "search", "status": "success", "backend": backend, "query": query, "result_count": len(results)})
-            print(json.dumps(payload, ensure_ascii=False))
-            return 0
         except Exception as exc:  # noqa: BLE001
             last_error = str(exc)
             log_action(paths, {"action": "search", "status": "error", "backend": backend, "query": query, "error": last_error, "terminal_failure": isinstance(exc, HTTPResponsePolicyError) or position == len(backends) - 1})
             if isinstance(exc, HTTPResponsePolicyError):
                 raise
+            continue
+        payload = json.dumps({"query": query, "result_count": len(results), "results": results}, ensure_ascii=False)
+        capture = save_search_capture(paths, payload.encode("utf-8"))
+        log_action(paths, {"action": "search", "status": "success", "backend": backend,
+                           "query": query, "result_count": len(results), **capture})
+        print(payload)
+        return 0
     raise SystemExit(last_error or "search failed")
 
 
@@ -1145,6 +1144,13 @@ def verify_cached_page(paths: TaskPaths | Path, record: dict[str, Any]) -> Path:
     return path
 
 
+def save_search_capture(paths: TaskPaths, raw: bytes) -> dict[str, str]:
+    digest = hashlib.sha256(raw).hexdigest()
+    relative = f"cache/searches/{digest}.json"
+    write_snapshot(contained(paths.task_root, paths.task_root / relative), raw)
+    return {"capture_path": relative, "capture_sha256": digest}
+
+
 def command_record_search(args: argparse.Namespace) -> int:
     """Import an external/native result artifact, without performing a search."""
     paths = task_paths(Path(args.task_root))
@@ -1165,14 +1171,12 @@ def command_record_search(args: argparse.Namespace) -> int:
         raise ValueError("Recorded search must be a JSON results array or an object containing results")
     if status == "error":
         results = []
-    digest = hashlib.sha256(raw).hexdigest()
-    relative = f"cache/searches/{digest}.json"
-    write_snapshot(contained(paths.task_root, paths.task_root / relative), raw)
+    capture = save_search_capture(paths, raw)
     log_action(paths, {"action": "search", "status": status, "backend": args.backend,
-                       "query": args.query, "result_count": len(results), "capture_path": relative,
-                       "capture_sha256": digest, "origin": "imported_external_result",
+                       "query": args.query, "result_count": len(results), **capture,
+                       "origin": "imported_external_result",
                        **({"error": getattr(args, "error", None) or "See captured error artifact"} if status == "error" else {})})
-    print(json.dumps({"status": "success", "capture_path": relative, "result_count": len(results)}))
+    print(json.dumps({"status": "success", **capture, "result_count": len(results)}))
     return 0
 
 

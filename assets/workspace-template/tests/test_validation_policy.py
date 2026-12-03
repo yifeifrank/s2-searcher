@@ -10,7 +10,7 @@ from unittest import mock
 from test_core_regressions import CoreFixture, ROOT
 from test_native_search_returns import search_event
 
-import api_coder
+from tools.search_selection import native_search_excerpts
 import batch
 import validate
 from router import route_contract
@@ -136,7 +136,7 @@ class ValidationPolicyTests(CoreFixture):
         validate.research_check(self.task)
         validate.research_check(self.task, audit=True)
         self.assertEqual(json.loads((self.task / "searcher_worklog.json").read_text())["native_source_count"], 0)
-        self.assertEqual(api_coder.native_search_excerpts(self.task), [])
+        self.assertEqual(native_search_excerpts(self.task), [])
         log.write_bytes(search_event("s"))
         with self.assertRaises(SystemExit):
             validate.research_check(self.task)
@@ -164,7 +164,7 @@ class ValidationPolicyTests(CoreFixture):
         validate.research_check(self.task)
         validate.research_check(self.task, audit=True)
         self.assertEqual(json.loads((self.task / "searcher_worklog.json").read_text())["search_call_count"], 0)
-        self.assertEqual(api_coder.native_search_excerpts(self.task), [])
+        self.assertEqual(native_search_excerpts(self.task), [])
         log.unlink()
         with self.assertRaises(SystemExit):
             validate.research_check(self.task)
