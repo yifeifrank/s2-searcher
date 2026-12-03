@@ -15,15 +15,17 @@ import signal
 import subprocess
 import sys
 import time
+from itertools import groupby
 from pathlib import Path
 from typing import Any
 
 from router import route_contract
+from tools.immutable_storage import contained, resolved_path
 from tools.native_search_capture import (
     bounded_event_records, completed_item, delivered_search_results, native_event_action_and_query, returned_event_id,
     normalize_native_url as _clean_native_url,
 )
-from tools.task_integrity import batch_directory_lock, prepare_identity, seal_completion, verify_completion
+from tools.task_integrity import batch_directory_lock, prepare_identity, seal_completion, stable_contract, verify_completion
 
 
 FRAMEWORK_ROOT = Path(__file__).resolve().parent
@@ -36,6 +38,7 @@ WRITE_RETRY_DELAYS = (0.25, 1.0, 3.0, 5.0)
 CODEX_NATIVE_WORKFLOW = "prompts/workflows/online_agent_codex_native.md"
 NATIVE_CAPTURE_VERSION = "codex-native-search-v1"
 SESSION_STATE_VERSION = "research-session-v1"
+RESEARCH_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")
 URL_RE = re.compile(r"https?://[^\s<>\]\[\"']+", re.IGNORECASE)
 MARKDOWN_LINK_RE = re.compile(r"\[([^\]]+)\]\((https?://[^\s)]+)\)", re.IGNORECASE)
 
@@ -230,6 +233,7 @@ def contract_from_row(row: dict[str, Any], index: int, framework: dict[str, Any]
     coder_mode = coder_mode or str(framework.get("coder_mode_default", "none"))
     return {
         "contract_version": "research-task-v1",
+        "validation_policy": str(row.get("validation_policy") or framework.get("validation_policy", "format")),
         "task_id": safe_task_id(row, index),
         "objective": str(row.get("objective", "")).strip(),
         "instructions_path": str(row.get("instructions_path") or framework.get("instructions_path", "inputs/instruction.md")),
@@ -267,26 +271,41 @@ def setup_task(
     task_root: Path, contract: dict[str, Any], decision: dict[str, Any], *,
     resume: bool = False, execution: dict[str, Any] | None = None,
 ) -> bool:
-    resolved, identity = prepare_identity(contract, decision, FRAMEWORK_ROOT, task_root, execution)
     # Never replace the incoming contract before checking an existing attempt.
     existed = task_root.exists() and any(task_root.iterdir())
     if existed:
         if not resume:
             raise ValueError("Task directory already contains work; choose a new tasks directory or use verified --resume")
         previous = task_root / "input_identity.json"
-        if not previous.is_file() or json.loads(previous.read_text(encoding="utf-8")) != identity:
+        if not previous.is_file():
             raise ValueError("Resume refused: task, sources, controls, or execution settings changed (or identity is missing)")
-        if json.loads((task_root / "task_contract.json").read_text(encoding="utf-8")) != resolved:
-            # Position metadata may legitimately change in a retry manifest.
-            saved = json.loads((task_root / "task_contract.json").read_text(encoding="utf-8"))
-            saved.get("metadata", {}).pop("manifest_index", None)
-            incoming = json.loads(json.dumps(resolved))
-            incoming.get("metadata", {}).pop("manifest_index", None)
-            if saved != incoming:
-                raise ValueError("Resume refused: saved task contract changed")
+        recorded = json.loads(previous.read_text(encoding="utf-8"))
+        saved = json.loads((task_root / "task_contract.json").read_text(encoding="utf-8"))
+        if not isinstance(recorded, dict) or not isinstance(saved, dict):
+            raise ValueError("Resume refused: saved task contract and input identity must be JSON objects")
+        metadata = contract.get("metadata", {})
+        if not isinstance(metadata, dict) or not isinstance(saved.get("metadata"), dict):
+            raise ValueError("Resume refused: task contract metadata must be a JSON object")
+        row = metadata.get("manifest_row")
+        defaulted_policy = (isinstance(row, dict) and not row.get("validation_policy")) or metadata.get("work_mode") == "inquiry"
+        if defaulted_policy:
+            # Generated defaults affect new tasks only.
+            contract = dict(contract)
+            if "validation_policy" in saved:
+                contract["validation_policy"] = saved["validation_policy"]
+            else:
+                contract.pop("validation_policy", None)
+        resolved, identity = prepare_identity(
+            contract, decision, FRAMEWORK_ROOT, task_root, execution, version=recorded.get("version"),
+        )
+        if recorded != identity:
+            raise ValueError("Resume refused: task, sources, controls, or execution settings changed (or identity is missing)")
+        if stable_contract(saved) != stable_contract(resolved):
+            raise ValueError("Resume refused: saved task contract changed")
         if json.loads((task_root / "route_decision.json").read_text(encoding="utf-8")) != decision:
             raise ValueError("Resume refused: saved route decision changed")
         return True
+    resolved, identity = prepare_identity(contract, decision, FRAMEWORK_ROOT, task_root, execution)
     # Validate schemas and the instruction/codebook mirror before creating files.
     from validate import Validation, contract_check
     check = Validation()
@@ -415,7 +434,7 @@ def claude_prefix() -> list[str]:
 def codex_command(
     model: str, task_root: Path, session_ref: str = "",
     ignore_user_config: bool = False, unsafe_unattended: bool = False,
-    native_search: bool = False,
+    native_search: bool = False, research_effort: str = "",
 ) -> list[str]:
     permissions = (
         ["--dangerously-bypass-approvals-and-sandbox"]
@@ -429,6 +448,8 @@ def codex_command(
             "-c", "features.plugins=false",
             "-c", "features.remote_plugin=false",
         ])
+    if research_effort:
+        permissions.extend(["-c", f"model_reasoning_effort={json.dumps(research_effort)}"])
     common = [
         "--skip-git-repo-check", "--json",
         "-o", str(task_root / "last_message.txt"),
@@ -556,6 +577,12 @@ def configure_output_limits() -> None:
 
 configure_output_limits()
 OUTPUT_CHUNK_BYTES = 65536
+LEGACY_WORKLOG_DIAGNOSTIC = re.compile(
+    rb"\d{4}-\d{2}-\d{2}T\S+ ERROR codex_core::tools::router: "
+    rb"error=apply_patch verification failed: Failed to find expected lines in "
+    rb"(?:.+[\\/])?searcher_worklog\.json:"
+)
+LEGACY_WORKLOG_FIELDS = {"id", "category", "objective", "status", "attempts", "evidence_refs", "notes"}
 
 
 def _merge_event_meta(left: dict[str, Any], right: dict[str, Any]) -> dict[str, Any]:
@@ -609,8 +636,14 @@ class ProcessOutput(bytes):
 
 class OutputCapture:
     """Incrementally parse bounded NDJSON records and keep a bounded byte tail."""
-    def __init__(self, event_mode: bool = True) -> None:
+    def __init__(
+        self, event_mode: bool = True, *, diagnostics_only: bool = False,
+        legacy_mixed_output: bool = False,
+    ) -> None:
         self.event_mode = event_mode
+        self.diagnostics_only = diagnostics_only
+        self.legacy_mixed_output = legacy_mixed_output
+        self.worklog_excerpt = False
         self.tail = bytearray()
         self.record = bytearray()
         self.discarding = False
@@ -628,21 +661,39 @@ class OutputCapture:
         self.meta["turn_failed"] = True
         self.meta["error_messages"] = ([message] + self.meta["error_messages"])[:20]
 
+    def _legacy_worklog_fragment(self, raw: bytes, indented: bool) -> bool:
+        # Older attempt logs merged stderr and stdout. Recognize only contiguous,
+        # complete worklog rows echoed by the specific Codex apply_patch error.
+        if self.worklog_excerpt and indented and raw.startswith(b"{") and raw.endswith(b"},"):
+            try:
+                row = json.loads(raw[:-1])
+            except json.JSONDecodeError:
+                pass
+            else:
+                if isinstance(row, dict) and "type" not in row and LEGACY_WORKLOG_FIELDS <= row.keys():
+                    return True
+        self.worklog_excerpt = bool(LEGACY_WORKLOG_DIAGNOSTIC.fullmatch(raw))
+        return False
+
     def _record(self) -> None:
         self.line_number += 1
+        indented = self.record[:1] in (b" ", b"\t")
         raw = bytes(self.record).strip()
         self.record.clear()
         if not raw:
+            self.worklog_excerpt = False
             return
         if self.line_number == 1:
             raw = raw.removeprefix(b"\xef\xbb\xbf")
         try:
-            # The legacy event interpreter is called only on one size-bounded record.
-            # A malformed JSON-looking record is an explicit audit failure.
-            if self.event_mode and raw.startswith(b"{"):
+            diagnostic = self.diagnostics_only or (
+                self.legacy_mixed_output and self._legacy_worklog_fragment(raw, indented)
+            )
+            if self.event_mode and not diagnostic and raw.startswith(b"{"):
                 json.loads(raw)
-            item_meta = _parse_event_records(raw, line_offset=self.line_number - 1)
-            _merge_event_meta(self.meta, item_meta)
+            item_meta = _parse_event_records(None if diagnostic else raw, line_offset=self.line_number - 1)
+            if not diagnostic:
+                _merge_event_meta(self.meta, item_meta)
             self.warnings = merge_api_warning_info(
                 self.warnings, _extract_api_warnings_records(raw, item_meta))
             self.plain_warnings = merge_api_warning_info(
@@ -661,7 +712,11 @@ class OutputCapture:
             for index, part in enumerate(parts):
                 if not self.discarding:
                     if len(self.record) + len(part) > EVENT_RECORD_BYTES:
-                        self.fail(f"Runtime output record exceeds RESEARCH_EVENT_RECORD_BYTES={EVENT_RECORD_BYTES}; full output is in the attempt log")
+                        log_kind = "diagnostic" if self.diagnostics_only else "attempt"
+                        self.fail(
+                            f"Runtime output record exceeds RESEARCH_EVENT_RECORD_BYTES={EVENT_RECORD_BYTES}; "
+                            f"full output is in the {log_kind} log"
+                        )
                         self.record.clear()
                         self.discarding = True
                     else:
@@ -673,9 +728,21 @@ class OutputCapture:
                     else:
                         self._record()
 
-    def finish(self, log_path: Path | None = None) -> ProcessOutput:
+    def finish(self, log_path: Path | None = None, diagnostics: OutputCapture | None = None) -> ProcessOutput:
         if self.record and not self.discarding:
             self._record()
+        if diagnostics is not None:
+            if diagnostics.record and not diagnostics.discarding:
+                diagnostics._record()
+            self.output_bytes += diagnostics.output_bytes
+            self.line_number += diagnostics.line_number
+            self.tail.extend(diagnostics.tail)
+            if len(self.tail) > OUTPUT_TAIL_BYTES:
+                del self.tail[:-OUTPUT_TAIL_BYTES]
+            self.warnings = merge_api_warning_info(self.warnings, diagnostics.warnings)
+            self.plain_warnings = merge_api_warning_info(self.plain_warnings, diagnostics.plain_warnings)
+            for error in diagnostics.errors:
+                self.fail(error)
         return ProcessOutput(bytes(self.tail), self, log_path)
 
 
@@ -722,26 +789,131 @@ class OutputSummary:
 
 
 def read_output_log(path: Path, event_mode: bool = True) -> ProcessOutput:
-    capture = OutputCapture(event_mode=event_mode)
-    if path.is_file():
-        with path.open("rb") as source:
-            while chunk := source.read(OUTPUT_CHUNK_BYTES):
-                capture.feed(chunk)
-    return capture.finish(path)
+    index = output_log_index_path(path)
+    log_path = index if index.is_file() else path
+    if not event_mode:
+        capture = OutputCapture(event_mode=False)
+        for chunk in iter_output_log_chunks(path):
+            capture.feed(chunk)
+        return capture.finish(log_path)
+
+    summary = OutputSummary()
+    for primary, group in groupby(output_log_segments(path), key=lambda part: _primary_log_path(part[0])):
+        segment, identity = next(group)
+        companion = next(group, None)
+        if segment != primary or (companion is not None and companion[0] != _diagnostic_log_path(primary)):
+            raise ValueError("Invalid runtime output log stream order")
+        if next(group, None) is not None:
+            raise ValueError("Duplicate runtime output log stream")
+        capture = OutputCapture(legacy_mixed_output=companion is None)
+        for chunk in iter_log_segment(segment, identity):
+            capture.feed(chunk)
+        diagnostics = None
+        if companion is not None:
+            diagnostics = OutputCapture(event_mode=False, diagnostics_only=True)
+            for chunk in iter_log_segment(*companion):
+                diagnostics.feed(chunk)
+        summary += capture.finish(diagnostics=diagnostics)
+    return summary.capture.finish(log_path)
+
+
+def output_log_index_path(path: Path) -> Path:
+    return path if path.name.endswith(".log.index.json") else path.with_name(path.name + ".index.json")
+
+
+def output_log_exists(path: Path) -> bool:
+    return path.is_file() or output_log_index_path(path).is_file()
+
+
+def _diagnostic_log_path(path: Path) -> Path:
+    return path.with_name(path.name + ".stderr")
+
+
+def _primary_log_path(segment: Path) -> Path:
+    return segment.with_name(segment.name.removesuffix(".stderr"))
+
+
+def _raw_log_segments(path: Path):
+    yield path
+    diagnostics = _diagnostic_log_path(path)
+    if diagnostics.is_file():
+        yield diagnostics
+
+
+def output_log_segments(path: Path):
+    """Resolve indexed segments or historical raw logs within their task."""
+    index = output_log_index_path(path)
+    if not index.is_file():
+        if path.is_file():
+            for segment in _raw_log_segments(path):
+                yield contained(path.parent, segment), None
+        return
+    contained(index.parent, index)
+    with index.open("rb") as source:
+        payload = source.read(4 * 1024 * 1024 + 1)
+    if len(payload) > 4 * 1024 * 1024:
+        raise ValueError("Output log index exceeds 4 MiB")
+    value = json.loads(payload)
+    if not isinstance(value, dict) or value.get("format") != "research-log-index-v1":
+        raise ValueError("Invalid versioned output log index")
+    segments = value.get("segments")
+    if not isinstance(segments, list) or len(segments) > 4096:
+        raise ValueError("Invalid versioned output log index")
+    for entry in segments:
+        if not isinstance(entry, dict) or not isinstance(entry.get("path"), str):
+            raise ValueError("Invalid output log segment path")
+        relative = Path(entry["path"])
+        if relative.is_absolute() or ".." in relative.parts:
+            raise ValueError("Output log segment escapes the task")
+        segment = contained(index.parent, index.parent / relative)
+        if resolved_path(segment) == resolved_path(index) or segment.name.endswith(".index.json"):
+            raise ValueError("Nested/cyclic output log indexes are not allowed")
+        expected = entry.get("sha256")
+        if not isinstance(expected, str) or not re.fullmatch(r"[0-9a-f]{64}", expected):
+            raise ValueError("Output log segment has no valid SHA256")
+        if type(entry.get("bytes")) is not int or entry["bytes"] < 0:
+            raise ValueError("Output log segment has no valid byte count")
+        yield segment, entry
+
+
+def iter_log_segment(segment: Path, identity: dict[str, Any] | None):
+    """Stream raw bytes, checking indexed segments against the receipt."""
+    digest, size = hashlib.sha256(), 0
+    with segment.open("rb") as source:
+        while chunk := source.read(OUTPUT_CHUNK_BYTES):
+            if identity is not None:
+                digest.update(chunk)
+                size += len(chunk)
+            yield chunk
+    if identity is not None and (size != identity["bytes"] or digest.hexdigest() != identity["sha256"]):
+        raise ValueError(f"Output log segment identity changed: {segment}")
+
+
+def iter_output_log_chunks(path: Path):
+    for segment, identity in output_log_segments(path):
+        yield from iter_log_segment(segment, identity)
 
 
 def combine_output_logs(paths: list[Path], destination: Path) -> None:
-    """Rebuild the legacy aggregate artifact without loading its contents."""
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    temporary = destination.with_name(f".{destination.name}.{os.getpid()}.{time.time_ns()}.tmp")
-    try:
-        with temporary.open("xb") as sink:
-            for path in paths:
-                with path.open("rb") as source:
-                    shutil.copyfileobj(source, sink, length=OUTPUT_CHUNK_BYTES)
-        os.replace(temporary, destination)
-    finally:
-        temporary.unlink(missing_ok=True)
+    """Publish an ordered index and preserve any historical physical aggregate."""
+    entries = []
+    parent = resolved_path(destination.parent)
+    aggregate = resolved_path(destination)
+    for path in paths:
+        for segment in _raw_log_segments(path):
+            if len(entries) >= 4096:
+                raise ValueError("Output log index exceeds 4096 segments")
+            resolved = resolved_path(segment)
+            relative = resolved.relative_to(parent)
+            if resolved == aggregate or segment.name.endswith(".index.json"):
+                raise ValueError("Aggregate log cannot index itself or another index")
+            digest, size = hashlib.sha256(), 0
+            with segment.open("rb") as source:
+                while chunk := source.read(OUTPUT_CHUNK_BYTES):
+                    digest.update(chunk)
+                    size += len(chunk)
+            entries.append({"path": relative.as_posix(), "bytes": size, "sha256": digest.hexdigest()})
+    atomic_json(output_log_index_path(destination), {"format": "research-log-index-v1", "segments": entries})
 
 
 def _bounded_log_records(path: Path):
@@ -782,19 +954,23 @@ async def run_process(
     log_path: Path | None = None, *, event_mode: bool = True,
 ) -> tuple[int, bytes, bool]:
     # Open before spawning: a missing/unwritable evidence log must not leave a child.
-    handle = None
-    if log_path is not None:
-        log_path.parent.mkdir(parents=True, exist_ok=True)
-        handle = log_path.open("xb")
+    handle = diagnostic_handle = None
     capture = OutputCapture(event_mode=event_mode)
+    diagnostics = OutputCapture(event_mode=False, diagnostics_only=True) if event_mode else None
     process = None
     communication = None
     timed_out = False
     try:
+        if log_path is not None:
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            handle = log_path.open("xb")
+            if event_mode:
+                diagnostic_handle = _diagnostic_log_path(log_path).open("xb")
         process = await asyncio.create_subprocess_exec(
             *command, cwd=str(FRAMEWORK_ROOT), env=os.environ.copy(),
             stdin=asyncio.subprocess.PIPE if prompt is not None else asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE if event_mode else asyncio.subprocess.STDOUT,
             start_new_session=(os.name != "nt"),
         )
         await registry.add(process)
@@ -811,16 +987,20 @@ async def run_process(
                 finally:
                     process.stdin.close()
 
-        async def read_output() -> None:
-            assert process.stdout is not None
-            while chunk := await process.stdout.read(OUTPUT_CHUNK_BYTES):
-                if handle is not None:
-                    handle.write(chunk)
-                    handle.flush()
-                capture.feed(chunk)
+        async def read_output(stream: asyncio.StreamReader, sink, collector: OutputCapture) -> None:
+            while chunk := await stream.read(OUTPUT_CHUNK_BYTES):
+                if sink is not None:
+                    sink.write(chunk)
+                    sink.flush()
+                collector.feed(chunk)
 
         async def collect() -> None:
-            tasks = [asyncio.create_task(send_input()), asyncio.create_task(read_output())]
+            assert process.stdout is not None
+            tasks = [asyncio.create_task(send_input()),
+                     asyncio.create_task(read_output(process.stdout, handle, capture))]
+            if diagnostics is not None:
+                assert process.stderr is not None
+                tasks.append(asyncio.create_task(read_output(process.stderr, diagnostic_handle, diagnostics)))
             try:
                 await asyncio.gather(*tasks)
                 await process.wait()
@@ -840,17 +1020,18 @@ async def run_process(
         assert process is not None
         await kill_process_tree(process)
         marker = b"\nLauncher timeout: process tree terminated.\n"
-        # A descendant retaining stdout must not keep timeout cleanup waiting forever.
+        # Descendants retaining output pipes must not keep timeout cleanup waiting forever.
         if communication is not None:
             try:
                 await asyncio.wait_for(asyncio.shield(communication), timeout=5)
             except asyncio.TimeoutError:
                 communication.cancel()
                 await asyncio.gather(communication, return_exceptions=True)
-        if handle is not None:
-            handle.write(marker)
-            handle.flush()
-        capture.feed(marker)
+        marker_handle = diagnostic_handle if event_mode else handle
+        if marker_handle is not None:
+            marker_handle.write(marker)
+            marker_handle.flush()
+        (diagnostics if diagnostics is not None else capture).feed(marker)
     finally:
         if process is not None and process.returncode is None:
             await kill_process_tree(process)
@@ -859,9 +1040,11 @@ async def run_process(
             await asyncio.gather(communication, return_exceptions=True)
         if handle is not None:
             handle.close()
+        if diagnostic_handle is not None:
+            diagnostic_handle.close()
         if process is not None:
             await registry.discard(process)
-    output = capture.finish(log_path)
+    output = capture.finish(log_path, diagnostics=diagnostics)
     returncode = int(process.returncode if process is not None and process.returncode is not None else -9)
     if output.capture_errors and returncode == 0:
         returncode = 1
@@ -1286,7 +1469,7 @@ def _extract_api_warnings_records(output: bytes | None, meta: dict[str, Any], pl
                 continue
             try:
                 event = json.loads(line)
-            except json.JSONDecodeError:
+            except (json.JSONDecodeError, RecursionError):
                 event = None
             if isinstance(event, dict):
                 message = event.get("message")
@@ -1482,7 +1665,7 @@ def completed_research_attempt(state: dict[str, Any], attempt_number: int) -> bo
 
 def save_session_state(
     task_root: Path, runtime: str, session_ref: str, attempt: int, returncode: int,
-    timed_out: bool, validation_ok: bool,
+    timed_out: bool, validation_ok: bool, research_effort: str = "",
 ) -> None:
     path = task_root / "session_state.json"
     previous: dict[str, Any] = {}
@@ -1494,15 +1677,16 @@ def save_session_state(
         except (OSError, json.JSONDecodeError):
             pass
     attempts = previous.get("attempts") if isinstance(previous.get("attempts"), list) else []
-    attempts.append(
-        {
-            "attempt": attempt,
-            "completed_at_epoch": time.time(),
-            "returncode": returncode,
-            "timed_out": timed_out,
-            "validation_ok": validation_ok,
-        }
-    )
+    attempt_receipt: dict[str, Any] = {
+        "attempt": attempt,
+        "completed_at_epoch": time.time(),
+        "returncode": returncode,
+        "timed_out": timed_out,
+        "validation_ok": validation_ok,
+    }
+    if research_effort:
+        attempt_receipt["research_effort"] = research_effort
+    attempts.append(attempt_receipt)
     atomic_json(
         path,
         {
@@ -1594,13 +1778,14 @@ async def progress_reporter(progress: Progress, interval: float, stop: asyncio.E
 class BatchControl:
     def __init__(
         self, failure_mode: str, quota_pause_seconds: float, quota_max_pause_seconds: float,
-        progress: Progress, registry: ProcessRegistry,
+        progress: Progress, registry: ProcessRegistry, *, coder_parallelism: int = 1,
     ) -> None:
         self.failure_mode = failure_mode
         self.quota_pause_seconds = quota_pause_seconds
         self.quota_max_pause_seconds = quota_max_pause_seconds
         self.progress = progress
         self.registry = registry
+        self.coder_slots = asyncio.Semaphore(coder_parallelism)
         self.abort_event = asyncio.Event()
         self.run_gate = asyncio.Event()
         self.run_gate.set()
@@ -1754,6 +1939,27 @@ async def skipped_result(
 # Per-row execution
 # ---------------------------------------------------------------------------
 
+class ResearchSlot:
+    """Release research capacity as soon as a validated task enters coding."""
+
+    def __init__(self, semaphore: asyncio.Semaphore) -> None:
+        self.semaphore = semaphore
+        self.held = False
+
+    async def __aenter__(self) -> ResearchSlot:
+        await self.semaphore.acquire()
+        self.held = True
+        return self
+
+    def release(self) -> None:
+        if self.held:
+            self.held = False
+            self.semaphore.release()
+
+    async def __aexit__(self, *exc_info: Any) -> None:
+        self.release()
+
+
 async def run_one(
     row: dict[str, Any], index: int, framework: dict[str, Any], args: argparse.Namespace,
     tasks_dir: Path, semaphore: asyncio.Semaphore, progress: Progress,
@@ -1761,7 +1967,7 @@ async def run_one(
     snapshots: NativeSnapshotCoordinator | None = None,
 ) -> dict[str, Any]:
     args = argparse.Namespace(**vars(args))
-    for field in ("runtime", "model"):
+    for field in ("runtime", "model", "research_effort"):
         if row.get(field):
             setattr(args, field, str(row[field]))
     snapshots = snapshots or NativeSnapshotCoordinator()
@@ -1789,6 +1995,13 @@ async def run_one(
             contract.setdefault("budgets", {})["max_runtime_seconds"] = 0
         decision = route_contract(contract, framework)
         apply_runtime_search_mode(decision, args.runtime, getattr(args, "codex_search_mode", "native"))
+        research_effort = ""
+        if decision["selected_route"] != "direct_api":
+            research_effort = str(getattr(args, "research_effort", "") or "").strip().lower()
+            if research_effort and args.runtime != "codex":
+                raise ValueError("The research_effort override requires the Codex runtime")
+            if research_effort and research_effort not in RESEARCH_EFFORTS:
+                raise ValueError(f"Invalid research_effort: {research_effort}")
         execution = {key: getattr(args, key, None) for key in (
             "runtime", "model", "session_timeout_sec", "direct_api_timeout_sec",
             "coder_api_timeout_sec", "ignore_user_config", "unsafe_unattended", "child_agent_audit",
@@ -1796,6 +2009,8 @@ async def run_one(
         )}
         if args.runtime == "codex" and decision["selected_route"] != "direct_api":
             execution["codex_research_apps"] = os.environ.get("CODEX_RESEARCH_APPS") == "1"
+            if research_effort:
+                execution["research_effort"] = research_effort
         execution["providers"] = {key: os.environ.get(key, "") for key in (
             "DIRECT_API_MODEL", "DIRECT_API_BASE_URL", "DIRECT_API_REASONING_EFFORT",
             "EVIDENCE_CODER_MODEL", "EVIDENCE_CODER_BASE_URL", "EVIDENCE_CODER_REASONING_EFFORT",
@@ -1864,7 +2079,7 @@ async def run_one(
             )
 
         queued_at = time.time()
-        async with semaphore:
+        async with ResearchSlot(semaphore) as research_slot:
             if control.abort_event.is_set():
                 return await skipped_result(
                     task_id, index, decision, task_root, started, progress,
@@ -1950,7 +2165,7 @@ async def run_one(
                             codex_command(
                                 args.model, task_root, session_ref,
                                 args.ignore_user_config, args.unsafe_unattended,
-                                native_search=native_capture,
+                                native_search=native_capture, research_effort=research_effort,
                             )
                             if args.runtime == "codex"
                             else claude_command(args.model, session_ref, args.unsafe_unattended)
@@ -2005,7 +2220,7 @@ async def run_one(
                         write_log_text(task_root / f"validation.attempt-{attempt_offset + attempt_count}.log", validation)
                         save_session_state(
                             task_root, args.runtime, session_ref, attempt_offset + attempt_count,
-                            returncode, timed_out, research_valid and child_audit_ok,
+                            returncode, timed_out, research_valid and child_audit_ok, research_effort,
                         )
                         if returncode == 0 and research_valid and child_audit_ok:
                             break
@@ -2035,16 +2250,22 @@ async def run_one(
                 child_audit_ok = child_audit["child_agent_audit_verified"] or args.child_agent_audit != "enforce"
                 research_valid = research_valid and child_audit_ok
 
-                if research_valid and coder_mode == "api" and await control.wait_until_runnable():
+                coder_result = None
+                if research_valid and coder_mode == "api":
+                    research_slot.release()
                     # The optional coder is deliberately one model request, not an
                     # agent or a conversational correction loop. A failed call is
                     # left for an explicit batch retry/resume.
                     coder_attempt = 1 + max((int(path.stem.rsplit("-", 1)[1]) for path in task_root.glob("coder_api.attempt-*.log")), default=0)
                     coder_timeout = float(args.coder_api_timeout_sec)
-                    coder_rc, coder_output, coder_timed_out = await run_process(
-                        api_command(task_root, coder=True), None, coder_timeout, registry,
-                        task_root / f"coder_api.attempt-{coder_attempt}.log", event_mode=False,
-                    )
+                    async with control.coder_slots:
+                        if await control.wait_until_runnable():
+                            coder_result = await run_process(
+                                api_command(task_root, coder=True), None, coder_timeout, registry,
+                                task_root / f"coder_api.attempt-{coder_attempt}.log", event_mode=False,
+                            )
+                if coder_result is not None:
+                    coder_rc, coder_output, coder_timed_out = coder_result
                     coder_meta = parse_session_events(coder_output)
                     coder_warnings = extract_api_warnings(coder_output, coder_meta, plain_diagnostics=True)
                     categories = coder_warnings["api_failure_categories"]
@@ -2075,7 +2296,7 @@ async def run_one(
                 all_output, final_meta, plain_diagnostics=(route == "direct_api")
             )
             coder_log = task_root / "coder_api.log"
-            if coder_log.is_file():
+            if output_log_exists(coder_log):
                 coder_bytes = read_output_log(coder_log, event_mode=False)
                 for capture_error in coder_bytes.capture_errors:
                     all_output.capture.fail(capture_error)
@@ -2236,30 +2457,36 @@ async def run_prepared_batch(args, framework, manifest, rows, tasks_dir, task_id
     progress = Progress(tasks_dir, task_ids)
     registry = ProcessRegistry()
     snapshots = NativeSnapshotCoordinator()
+    coder_parallelism = getattr(args, "max_coder_parallel", None) or args.max_parallel
     control = BatchControl(
         args.api_failure_mode,
         args.quota_pause_seconds,
         args.quota_max_pause_seconds,
         progress,
         registry,
+        coder_parallelism=coder_parallelism,
     )
     semaphore = asyncio.Semaphore(max(1, args.max_parallel))
     stop_reporter = asyncio.Event()
     await progress.set_batch_state("dry-run" if args.dry_run else "running")
     reporter = asyncio.create_task(progress_reporter(progress, args.progress_interval_sec, stop_reporter))
-    try:
-        results = list(
-            await asyncio.gather(
-                *[
-                    run_one(
-                        row, index, framework, args, tasks_dir, semaphore,
-                        progress, control, registry, snapshots,
-                    )
-                    for index, row in enumerate(rows)
-                ]
+    remaining = iter(enumerate(rows))
+    results = [{} for _ in rows]
+
+    async def consume() -> None:
+        for index, row in remaining:
+            results[index] = await run_one(
+                row, index, framework, args, tasks_dir, semaphore, progress, control, registry, snapshots,
             )
-        )
+
+    worker_limit = args.max_parallel if args.dry_run else args.max_parallel + coder_parallelism
+    workers = [asyncio.create_task(consume()) for _ in range(min(worker_limit, len(rows)))]
+    try:
+        await asyncio.gather(*workers)
     finally:
+        for worker in workers:
+            worker.cancel()
+        await asyncio.gather(*workers, return_exceptions=True)
         stop_reporter.set()
         await reporter
         await registry.kill_all()
@@ -2291,7 +2518,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--native-archive-mode", choices=("snapshot", "metadata"), default="snapshot",
-        help="For Codex-native search, preserve URL metadata and optionally cache pages after each turn",
+        help="For Codex-native search, preserve search events and exposed excerpts, and optionally snapshot pages",
     )
     parser.add_argument(
         "--native-retriever-backend", choices=("jina", "firecrawl", "exa", "direct"), default="jina",
@@ -2303,7 +2530,15 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--tasks-dir", default="tasks")
     parser.add_argument("--max-parallel", type=int, default=4)
+    parser.add_argument(
+        "--max-coder-parallel", type=int,
+        help="Independent optional API-coder capacity (defaults to --max-parallel)",
+    )
     parser.add_argument("--model", default="")
+    parser.add_argument(
+        "--research-effort", choices=RESEARCH_EFFORTS, default="",
+        help="Override the Codex research worker's reasoning effort",
+    )
     parser.add_argument(
         "--coder-mode", choices=("none", "api"), default=None,
         help="Override post-research coding for local/online rows; contracts default to none",
@@ -2338,6 +2573,7 @@ def main() -> None:
     args = parse_args()
     numeric_errors = (
         args.max_parallel < 1
+        or (args.max_coder_parallel is not None and args.max_coder_parallel < 1)
         or args.retries < 0
         or args.session_timeout_sec < 0
         or (args.direct_api_timeout_sec is not None and args.direct_api_timeout_sec <= 0)

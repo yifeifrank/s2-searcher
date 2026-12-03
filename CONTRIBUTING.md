@@ -10,3 +10,5 @@ This is an early friend preview. Small, auditable changes are welcome.
 
 Prompt changes should preserve planning, search refinement, evidence archival, explicit gaps, and evidence-freeze requirements. Permission expansions require a clear threat-model justification and tests.
 
+
+The distributable uses the sorted public file inventory in `scripts/release-files.txt`. Review that inventory when adding or retiring package resources. Local experiment files and linked files do not belong in a release.

@@ -12,7 +12,6 @@ import tempfile
 import unittest
 from email.message import Message
 from pathlib import Path
-from types import SimpleNamespace
 from urllib.error import HTTPError
 from unittest.mock import patch
 
@@ -206,6 +205,22 @@ class HTTPPolicyPropagationTests(unittest.TestCase):
         self.environ.start()
         self.addCleanup(self.environ.stop)
 
+    @staticmethod
+    def task_paths(root: Path) -> research_tools.TaskPaths:
+        task = root / "tasks" / "fixture"
+        local = task / "cache"
+        shared = root / "tasks" / "_global_cache"
+        return research_tools.TaskPaths(
+            task_root=task,
+            framework_root=root,
+            local_pages=local / "pages",
+            local_index=local / "cache_index.jsonl",
+            local_log=local / "research_log.ndjson",
+            evidence_file=task / "evidence.ndjson",
+            global_pages=shared / "pages",
+            global_index=shared / "index.jsonl",
+        )
+
     def test_exa_policy_errors_bypass_retry(self) -> None:
         for error_type in (research_tools.HTTPResponsePolicyError, research_tools.HTTPResponseLimitError):
             with self.subTest(error_type=error_type.__name__):
@@ -222,8 +237,8 @@ class HTTPPolicyPropagationTests(unittest.TestCase):
     def test_search_logs_policy_failure_and_does_not_fallback(self) -> None:
         for error_type in (research_tools.HTTPResponsePolicyError, research_tools.HTTPResponseLimitError):
             with self.subTest(error_type=error_type.__name__), tempfile.TemporaryDirectory() as temporary:
-                paths = SimpleNamespace(local_log=Path(temporary) / "research_log.ndjson")
-                args = argparse.Namespace(task_root=temporary, search_intent=None,
+                paths = self.task_paths(Path(temporary))
+                args = argparse.Namespace(task_root=str(paths.task_root), search_intent=None,
                                           query="test query", backend="primary", num_results=3)
                 error = error_type("response rejected")
                 with patch.dict(os.environ, {"SEARCH_API_FALLBACKS": "second,third"}), \
@@ -244,11 +259,8 @@ class HTTPPolicyPropagationTests(unittest.TestCase):
     def test_retrieve_logs_policy_failure_without_fallback_or_cache(self) -> None:
         for error_type in (research_tools.HTTPResponsePolicyError, research_tools.HTTPResponseLimitError):
             with self.subTest(error_type=error_type.__name__), tempfile.TemporaryDirectory() as temporary:
-                root = Path(temporary)
-                paths = SimpleNamespace(local_log=root / "research_log.ndjson",
-                                        local_index=root / "local_index.jsonl",
-                                        global_index=root / "global_index.jsonl")
-                args = argparse.Namespace(task_root=temporary, url="https://example.invalid/data",
+                paths = self.task_paths(Path(temporary))
+                args = argparse.Namespace(task_root=str(paths.task_root), url="https://example.invalid/data",
                                           log_context="cap test", force_refresh=True,
                                           backend="primary", fallbacks="second,third", timeout=5)
                 error = error_type("response rejected")

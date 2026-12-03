@@ -47,6 +47,10 @@ class InquiryContractTests(unittest.TestCase):
     def setUp(self) -> None:
         self.framework = json.loads((ROOT / "framework.json").read_text(encoding="utf-8"))
 
+    def test_research_effort_reaches_inquiry_launcher(self) -> None:
+        args = arguments(research_effort="high")
+        self.assertEqual(inquiry.execution_args(args, self.framework).research_effort, "high")
+
     def test_online_inquiry_reuses_existing_agent_contract(self) -> None:
         contract = inquiry.inquiry_contract(arguments(), self.framework)
         decision = route_contract(contract, self.framework)

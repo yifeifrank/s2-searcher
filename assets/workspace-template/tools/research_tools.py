@@ -6,10 +6,11 @@ import hashlib
 import json
 import os
 import re
-import shutil
 import sys
 import time
+import uuid
 import xml.etree.ElementTree as ET
+from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from html import unescape
@@ -18,6 +19,18 @@ from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlparse
 from urllib.request import Request, urlopen, build_opener, ProxyHandler
+
+
+try:
+    from .immutable_storage import (
+        StorageIntegrityError, append_record, claim_writer_platform, contained,
+        materialize, metadata_lock, publish_bytes, readonly, resolved_path, verify_body,
+    )
+except ImportError:  # Direct CLI execution.
+    from immutable_storage import (
+        StorageIntegrityError, append_record, claim_writer_platform, contained,
+        materialize, metadata_lock, publish_bytes, readonly, resolved_path, verify_body,
+    )
 
 
 USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
@@ -72,16 +85,15 @@ def ensure_parent(path: Path) -> None:
 
 
 def append_ndjson(path: Path, payload: dict[str, Any]) -> None:
-    ensure_parent(path)
-    with path.open("a", encoding="utf-8") as fh:
-        fh.write(json.dumps(payload, ensure_ascii=False) + "\n")
+    claim_writer_platform(path.parent, trusted_root=path.parent, create=False)
+    append_record(path, payload)
 
 
-def read_ndjson(path: Path) -> list[dict[str, Any]]:
+def iter_ndjson(path: Path):
     if not path.exists():
-        return []
-    items: list[dict[str, Any]] = []
-    with path.open(encoding="utf-8-sig") as fh:
+        return
+    claim_writer_platform(path.parent, trusted_root=path.parent, create=False)
+    with metadata_lock(path), path.open(encoding="utf-8-sig") as fh:
         for line in fh:
             line = line.strip()
             if not line:
@@ -91,8 +103,11 @@ def read_ndjson(path: Path) -> list[dict[str, Any]]:
             except json.JSONDecodeError:
                 continue
             if isinstance(item, dict):
-                items.append(item)
-    return items
+                yield item
+
+
+def read_ndjson(path: Path) -> list[dict[str, Any]]:
+    return list(iter_ndjson(path))
 
 
 def slugify(value: str) -> str:
@@ -291,6 +306,11 @@ def task_paths(task_root: Path) -> TaskPaths:
     evidence_file = task_root / "evidence.ndjson"
     global_pages = framework_root / "tasks" / "_global_cache" / "pages"
     global_index = framework_root / "tasks" / "_global_cache" / "index.jsonl"
+    for path in (local_pages, local_index, local_log, evidence_file):
+        contained(task_root, path)
+    for path in (global_pages, global_index):
+        contained(framework_root, path)
+    claim_writer_platform(task_root / "cache", trusted_root=task_root)
     local_pages.mkdir(parents=True, exist_ok=True)
     ensure_parent(local_index)
     ensure_parent(local_log)
@@ -310,6 +330,7 @@ def task_paths(task_root: Path) -> TaskPaths:
 
 
 def log_action(paths: TaskPaths, payload: dict[str, Any]) -> None:
+    claim_writer_platform(paths.task_root / "cache", trusted_root=paths.task_root)
     payload = dict(payload)
     payload.setdefault("timestamp", now_iso())
     append_ndjson(paths.local_log, payload)
@@ -317,17 +338,19 @@ def log_action(paths: TaskPaths, payload: dict[str, Any]) -> None:
 
 def lookup_cache(index_path: Path, url: str) -> dict[str, Any] | None:
     normalized = normalize_url(url)
-    for item in reversed(read_ndjson(index_path)):
+    latest = None
+    for item in iter_ndjson(index_path):
         if normalize_url(str(item.get("canonical_url", ""))) == normalized:
-            return item
-    return None
+            latest = item
+    return latest
 
 
 def lookup_cache_key(index_path: Path, cache_key: str) -> dict[str, Any] | None:
-    for item in reversed(read_ndjson(index_path)):
+    latest = None
+    for item in iter_ndjson(index_path):
         if str(item.get("cache_key", "")) == cache_key:
-            return item
-    return None
+            latest = item
+    return latest
 
 
 def cached_markdown_path(paths: TaskPaths, cache_key: str) -> Path:
@@ -335,7 +358,8 @@ def cached_markdown_path(paths: TaskPaths, cache_key: str) -> Path:
         raise ValueError(f"invalid cache_key: {cache_key!r}")
     path = paths.local_pages / f"{cache_key}.md"
     try:
-        path.resolve().relative_to(paths.local_pages.resolve())
+        contained(paths.task_root, paths.local_pages)
+        contained(paths.local_pages, path)
     except ValueError as exc:
         raise ValueError(f"cache_key resolves outside cache/pages: {cache_key!r}") from exc
     return path
@@ -372,10 +396,10 @@ def validate_archive_citation(paths: TaskPaths, item: dict[str, Any]) -> dict[st
     if end_line < start_line:
         raise ValueError("end_line must be >= start_line")
 
-    markdown_path = cached_markdown_path(paths, cache_key)
-    if not markdown_path.exists():
-        raise ValueError(f"cached markdown not found for cache_key {cache_key!r}: {markdown_path}")
-
+    record = lookup_cache_key(paths.local_index, cache_key)
+    if record is None:
+        raise ValueError(f"cache_key is not indexed in this task: {cache_key}")
+    markdown_path = verify_cached_page(paths, record)
     lines = markdown_path.read_text(encoding="utf-8-sig", errors="replace").splitlines()
     if end_line > len(lines):
         raise ValueError(
@@ -383,15 +407,11 @@ def validate_archive_citation(paths: TaskPaths, item: dict[str, Any]) -> dict[st
             f"({len(lines)} lines) for cache_key {cache_key!r}"
         )
 
-    record = lookup_cache_key(paths.local_index, cache_key)
-    if record is None:
-        raise ValueError(f"cache_key is not indexed in this task: {cache_key}")
-    verify_cached_page(paths, record)
     item["content_kind"] = record.get("content_kind", "source_text")
     if item["content_kind"] == "summary" and any(field in item for field in ("quote", "exact_quote", "quote_fragments")):
         raise ValueError("A generated summary cannot support an original-source quotation")
     excerpt = "\n".join(lines[start_line - 1:end_line])
-    page_hash = hashlib.sha256(markdown_path.read_bytes()).hexdigest()
+    page_hash = record["page_sha256"]
     for field, value in (("page_sha256", page_hash), ("source_excerpt", excerpt)):
         if field in item and item[field] != value:
             raise ValueError(f"{field} differs from the cited source")
@@ -421,49 +441,71 @@ def store_cache(
 ) -> dict[str, Any]:
     if content_kind not in {"source_text", "excerpt", "summary"}:
         raise ValueError(f"Unsupported content_kind: {content_kind}")
-    metadata = metadata or {}
+    contained(paths.task_root, paths.local_pages)
+    contained(paths.task_root, paths.local_index)
+    contained(paths.framework_root, paths.global_pages)
+    contained(paths.framework_root, paths.global_index)
+    claim_writer_platform(paths.task_root / "cache", trusted_root=paths.task_root)
+    if share:
+        claim_writer_platform(paths.global_pages.parent, trusted_root=paths.framework_root)
     data = markdown.encode("utf-8")
     page_hash = hashlib.sha256(data).hexdigest()
-    revision = hashlib.sha256(json.dumps(
-        [canonical_url, backend, content_kind, page_hash, metadata], sort_keys=True
-    ).encode("utf-8")).hexdigest()
-    # Bounded, portable names with immutable source/representation identities.
-    cache_key = f"{cache_key_for_url(canonical_url)[:80]}_{revision}"
+    capture_id = uuid.uuid4().hex
+    cache_key = f"capture_v2_{page_hash}_{capture_id}"
     rel_path = f"cache/pages/{cache_key}.md"
-    local_path = paths.task_root / rel_path
-    global_path = paths.global_pages / f"{cache_key}.md"
-    write_snapshot(local_path, data)
-    if share:
-        write_snapshot(global_path, data)
+    local_path = cached_markdown_path(paths, cache_key)
+    global_path = contained(paths.global_pages, paths.global_pages / f"{cache_key}.md")
+    body = None
+    if content_kind != "summary":
+        object_root = paths.global_pages.parent / "objects" if share else paths.task_root / "cache/objects"
+        owner = paths.framework_root if share else paths.task_root
+        body = contained(owner, object_root / page_hash[:2] / (page_hash + ".md"))
+        publish_bytes(body, data)
     record = {
-        "canonical_url": canonical_url,
-        "cache_key": cache_key,
-        "markdown_path": rel_path,
-        "backend": backend,
-        "stored_at": now_iso(),
-        "page_sha256": page_hash,
-        "content_sha256": page_hash,
-        "content_kind": content_kind,
-        **metadata,
+        **(metadata or {}), "storage_version": 2, "capture_id": capture_id,
+        "canonical_url": canonical_url, "cache_key": cache_key,
+        "markdown_path": rel_path, "backend": backend, "stored_at": now_iso(),
+        "page_sha256": page_hash, "content_sha256": page_hash, "content_kind": content_kind,
+        "shared_with_library": share,
     }
-    append_ndjson(paths.local_index, record)
-    if share:
-        append_ndjson(paths.global_index, {**record, "markdown_path": str(global_path)})
+    indexes = [paths.local_index] + ([paths.global_index] if share else [])
+    with ExitStack() as stack:
+        for index in sorted(set(indexes), key=lambda p: str(resolved_path(p))):
+            stack.enter_context(metadata_lock(index))
+        if body is not None:
+            materialize(body, local_path, page_hash, share=True)
+        else:
+            publish_bytes(local_path, data)
+        if share:
+            if body is not None:
+                materialize(body, global_path, page_hash, share=True)
+            else:
+                publish_bytes(global_path, data)
+            append_record(paths.global_index, {**record, "markdown_path": str(global_path)}, locked=True)
+        append_record(paths.local_index, record, locked=True)
     return record
 
 
+
 def materialize_global_hit(paths: TaskPaths, record: dict[str, Any]) -> dict[str, Any]:
+    contained(paths.framework_root, paths.global_pages)
+    contained(paths.task_root, paths.local_index)
+    claim_writer_platform(paths.task_root / "cache", trusted_root=paths.task_root)
+    claim_writer_platform(paths.global_pages.parent, trusted_root=paths.framework_root, create=False)
     cache_key = str(record["cache_key"])
-    source_path = paths.global_pages / f"{cache_key}.md"
-    rel_path = f"cache/pages/{cache_key}.md"
-    target_path = paths.task_root / rel_path
-    expected = record.get("page_sha256") or record.get("content_sha256")
-    if not source_path.is_file() or hashlib.sha256(source_path.read_bytes()).hexdigest() != expected:
-        raise ValueError(f"Global cache snapshot is missing, unversioned, or changed: {source_path}")
-    write_snapshot(target_path, source_path.read_bytes())
+    target_path = cached_markdown_path(paths, cache_key)
+    source_path = contained(paths.global_pages, paths.global_pages / f"{cache_key}.md")
     local_record = dict(record)
-    local_record["markdown_path"] = rel_path
-    local_record["page_sha256"] = expected
+    if local_record.get("storage_version") in (None, 1) and not local_record.get("page_sha256"):
+        # The legacy Inquiry library recorded the digest under this name.
+        local_record["page_sha256"] = local_record.get("content_sha256")
+    try:
+        verify_cached_page(source_path, local_record)
+    except StorageIntegrityError as exc:
+        raise StorageIntegrityError(f"Global cache snapshot is missing, unversioned, or changed: {source_path} ({exc})") from exc
+    materialize(source_path, target_path, local_record["page_sha256"],
+                share=local_record.get("storage_version") == 2 and local_record.get("content_kind") != "summary")
+    local_record["markdown_path"] = f"cache/pages/{cache_key}.md"
     local_record.setdefault("content_kind", "source_text")
     append_ndjson(paths.local_index, local_record)
     return local_record
@@ -486,15 +528,17 @@ def search_library(
         raise ValueError("num_results must be positive")
 
     newest: dict[str, dict[str, Any]] = {}
-    for record in reversed(read_ndjson(paths.global_index)):
+    contained(paths.framework_root, paths.global_index)
+    contained(paths.framework_root, paths.global_pages)
+    for record in iter_ndjson(paths.global_index):
         cache_key = str(record.get("cache_key", "")).strip()
-        if cache_key and cache_key not in newest:
+        if re.fullmatch(r"[A-Za-z0-9_]+", cache_key):
             newest[cache_key] = record
 
     matches: list[tuple[int, dict[str, Any]]] = []
     query_folded = query.casefold().strip()
     for cache_key, record in newest.items():
-        page = paths.global_pages / f"{cache_key}.md"
+        page = contained(paths.global_pages, paths.global_pages / f"{cache_key}.md")
         if not page.is_file():
             continue
         text = page.read_text(encoding="utf-8-sig", errors="replace")
@@ -913,6 +957,7 @@ def command_retrieve(args: argparse.Namespace) -> int:
         log_action(paths, {"action": "retrieve", "status": "success", "backend": payload["backend"], "url": url, "cache_hit": True, "source": "global", "context": context})
         print(json.dumps(payload, ensure_ascii=False))
         return 0
+    claim_writer_platform(paths.global_pages.parent, trusted_root=paths.framework_root)
     primary = args.backend or os.getenv("WEB_RETRIEVER_BACKEND", DEFAULT_RETRIEVER_BACKEND)
     fallback_value = (
         args.fallbacks
@@ -939,8 +984,8 @@ def command_retrieve(args: argparse.Namespace) -> int:
             return 0
         except Exception as exc:  # noqa: BLE001
             last_error = str(exc)
-            log_action(paths, {"action": "retrieve", "status": "error", "backend": backend, "url": url, "error": last_error, "context": context, "terminal_failure": isinstance(exc, HTTPResponsePolicyError) or position == len(backends) - 1})
-            if isinstance(exc, HTTPResponsePolicyError):
+            log_action(paths, {"action": "retrieve", "status": "error", "backend": backend, "url": url, "error": last_error, "context": context, "terminal_failure": isinstance(exc, (HTTPResponsePolicyError, StorageIntegrityError)) or position == len(backends) - 1})
+            if isinstance(exc, (HTTPResponsePolicyError, StorageIntegrityError)):
                 raise
     raise SystemExit(last_error or "retrieve failed")
 
@@ -1063,28 +1108,41 @@ def validate_quotation(item: dict[str, Any], excerpt: str) -> None:
 
 
 def write_snapshot(path: Path, data: bytes) -> None:
-    """Create once; concurrent identical materialization is harmless."""
-    ensure_parent(path)
-    temporary = path.with_name(f".{path.name}.{os.getpid()}.{time.time_ns()}.tmp")
-    try:
-        temporary.write_bytes(data)
-        try:
-            os.link(temporary, path)
-        except FileExistsError:
-            if path.read_bytes() != data:
-                raise ValueError(f"Immutable cached snapshot differs: {path}")
-    finally:
-        temporary.unlink(missing_ok=True)
+    """Preserve legacy bytes and publish new snapshots as readonly files."""
+    if path.is_symlink():
+        raise StorageIntegrityError(f"Immutable snapshot must not be a symlink: {path}")
+    if path.exists():
+        verify_body(path, hashlib.sha256(data).hexdigest())
+        return
+    publish_bytes(path, data)
 
 
-
-def verify_cached_page(paths: TaskPaths, record: dict[str, Any]) -> Path:
-    path = cached_markdown_path(paths, str(record["cache_key"]))
+def verify_capture_metadata(record: dict[str, Any]) -> str:
+    """Return the pinned digest after checking legacy or v2 capture metadata."""
     expected = record.get("page_sha256")
-    if not expected or not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != expected:
-        raise ValueError(f"Cached source is missing, unversioned, or changed: {path}")
-    return path
+    if not isinstance(expected, str) or not re.fullmatch(r"[0-9a-f]{64}", expected):
+        raise StorageIntegrityError("Missing or invalid cached page_sha256")
+    storage_version = record.get("storage_version")
+    if storage_version is not None and (type(storage_version) is not int or storage_version not in (1, 2)):
+        raise StorageIntegrityError(f"Unknown evidence storage version: {storage_version!r}")
+    if storage_version == 2:
+        key = str(record.get("cache_key", ""))
+        if not re.fullmatch(f"capture_v2_{expected}_[0-9a-f]{{32}}", key):
+            raise StorageIntegrityError("Immutable capture key/hash mismatch")
+        if record.get("capture_id") != key.rsplit("_", 1)[-1]:
+            raise StorageIntegrityError("Immutable capture identity mismatch")
+    return expected
 
+
+def verify_cached_page(paths: TaskPaths | Path, record: dict[str, Any]) -> Path:
+    path = paths if isinstance(paths, Path) else cached_markdown_path(paths, str(record["cache_key"]))
+    expected = verify_capture_metadata(record)
+    if not path.is_file():
+        raise StorageIntegrityError(f"Cached source is missing: {path}")
+    verify_body(path, expected)
+    if record.get("storage_version") == 2 and (path.is_symlink() or not readonly(path)):
+        raise StorageIntegrityError(f"Immutable cached source must be a readonly regular file: {path}")
+    return path
 
 
 def command_record_search(args: argparse.Namespace) -> int:
@@ -1109,7 +1167,7 @@ def command_record_search(args: argparse.Namespace) -> int:
         results = []
     digest = hashlib.sha256(raw).hexdigest()
     relative = f"cache/searches/{digest}.json"
-    write_snapshot(paths.task_root / relative, raw)
+    write_snapshot(contained(paths.task_root, paths.task_root / relative), raw)
     log_action(paths, {"action": "search", "status": status, "backend": args.backend,
                        "query": args.query, "result_count": len(results), "capture_path": relative,
                        "capture_sha256": digest, "origin": "imported_external_result",

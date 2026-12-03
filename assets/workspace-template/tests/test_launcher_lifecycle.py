@@ -43,12 +43,14 @@ class LifecycleTests(unittest.TestCase):
             coder_api_timeout_sec=30, codex_search_mode="provider", native_archive_mode="metadata",
             native_retriever_backend="jina", native_retrieval_timeout_sec=30)
         self.commands = []
+        self.research_efforts = []
 
     def run_row(self, mode="success", row=None):
         selected_row = row or self.row
 
         def command(model, task_root, session_ref="", *args, **kwargs):
             self.commands.append((model, session_ref))
+            self.research_efforts.append(kwargs.get("research_effort"))
             return [sys.executable, str(ROOT / "tests/fixtures/fake_worker.py"),
                     str(task_root), str(self.workspace), mode]
 
@@ -298,6 +300,99 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(self.commands[0][0], self.row["model"])
         identity = json.loads((self.tasks / "example/input_identity.json").read_text())
         self.assertEqual(identity["execution"]["model"], self.row["model"])
+
+    def test_row_research_effort_reaches_resume_and_the_attempt_receipt(self):
+        self.args.research_effort = "low"
+        self.row["research_effort"] = "high"
+        result = self.run_row("fail-first")
+        self.assertEqual(result["status"], "fail", result)
+        task = self.tasks / "example"
+        identity = json.loads((task / "input_identity.json").read_text())
+        self.assertEqual(identity["execution"]["research_effort"], "high")
+        self.args.resume = True
+        self.row["research_effort"] = "xhigh"
+        result = self.run_row()
+        self.assertEqual(result["status"], "fail", result)
+        self.assertEqual(self.research_efforts, ["high"])
+        self.row["research_effort"] = "high"
+        result = self.run_row()
+        self.assertEqual(result["status"], "pass", result)
+        self.assertEqual(self.research_efforts, ["high", "high"])
+        self.assertEqual(self.commands[-1][1], "fixture-session")
+        receipts = json.loads((task / "session_state.json").read_text())["attempts"]
+        self.assertEqual([r["research_effort"] for r in receipts], ["high", "high"])
+
+    def test_research_runs_while_coder_uses_its_independent_slot(self):
+        ids = ["first", "second"]
+        rows = [{**self.row, "task_id": key, "coder_mode": "api"} for key in ids]
+        manifest = self.workspace / "test_manifest.json"
+        manifest.write_text(json.dumps(rows), encoding="utf-8")
+        self.tasks.mkdir(parents=True)
+        args = argparse.Namespace(**vars(self.args), api_failure_mode="abort", quota_pause_seconds=1,
+                                  quota_max_pause_seconds=0, max_parallel=1, max_coder_parallel=1,
+                                  progress_interval_sec=1, retry_manifest=None)
+
+        def command(model, task_root, *rest, **kwargs):
+            mode = "research-wait" if task_root.name == "second" else "success"
+            return [sys.executable, str(ROOT / "tests/fixtures/fake_worker.py"),
+                    str(task_root), str(self.workspace), mode]
+
+        def api_command(task_root, coder=False):
+            self.assertTrue(coder)
+            mode = "coder-wait" if task_root.name == "first" else "coder"
+            return [sys.executable, str(ROOT / "tests/fixtures/fake_worker.py"),
+                    str(task_root), str(self.workspace), mode]
+
+        with mock.patch.object(batch, "FRAMEWORK_ROOT", self.workspace), \
+             mock.patch.object(batch, "codex_command", side_effect=command), \
+             mock.patch.object(batch, "api_command", side_effect=api_command), \
+             contextlib.redirect_stdout(io.StringIO()):
+            status = asyncio.run(batch.run_prepared_batch(
+                args, self.framework, manifest, rows, self.tasks, ids,
+            ))
+        results = json.loads((self.tasks / "batch_results.json").read_text())
+        self.assertEqual(status, 0, results)
+        self.assertEqual([(r["task_id"], r["status"]) for r in results], [(key, "pass") for key in ids])
+        for key in ids:
+            verify_completion(self.tasks / key)
+
+    def test_dry_run_dispatch_bounds_inflight_rows_and_preserves_order(self):
+        ids = [f"row-{i}" for i in range(12)]
+        rows = [{**self.row, "task_id": key} for key in ids]
+        manifest = self.workspace / "test_manifest.json"
+        self.tasks.mkdir(parents=True)
+        args = argparse.Namespace(**vars(self.args), api_failure_mode="abort", quota_pause_seconds=1,
+                                  quota_max_pause_seconds=0, max_parallel=2, max_coder_parallel=1,
+                                  progress_interval_sec=1, retry_manifest=None)
+        args.dry_run = True
+
+        async def exercise():
+            all_workers_ready = asyncio.Event()
+            allow_finish = asyncio.Event()
+            started = []
+
+            async def run_row(row, index, *rest):
+                started.append(index)
+                if len(started) == args.max_parallel:
+                    all_workers_ready.set()
+                await allow_finish.wait()
+                return {"task_id": row["task_id"], "status": "dry-run", "manifest_index": index}
+
+            with mock.patch.object(batch, "run_one", side_effect=run_row):
+                controller = asyncio.create_task(batch.run_prepared_batch(
+                    args, self.framework, manifest, rows, self.tasks, ids,
+                ))
+                try:
+                    await asyncio.wait_for(all_workers_ready.wait(), 5)
+                    self.assertEqual(started, [0, 1])
+                finally:
+                    allow_finish.set()
+                    self.assertEqual(await controller, 0)
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            asyncio.run(exercise())
+        results = json.loads((self.tasks / "batch_results.json").read_text())
+        self.assertEqual([r["task_id"] for r in results], ids)
 
 
 class ScaffoldTests(unittest.TestCase):

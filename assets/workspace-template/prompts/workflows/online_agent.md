@@ -20,9 +20,9 @@ Create and continuously maintain these files before the first search:
 2. `<workspace>/searcher_worklog.json`
 3. `<workspace>/research_report.md`
 
-Create the plan and worklog before searching. Update both after every search–retrieve–archive iteration; do not reconstruct them only at the end. Build `research_report.md` from the final reconciled evidence before freeze.
+Create the plan and worklog before searching. Update them after each meaningful research phase. Build `research_report.md` from the final reconciled evidence before freeze. If the task contract omits `validation_policy`, follow the legacy protocol: update both after each search–retrieve–archive iteration and keep iteration numbering consecutive.
 
-`plan.md` must contain:
+Organize `plan.md` around these headings. Use them exactly for legacy tasks:
 
 - `# Research Plan: <subject or task>`;
 - `## Objective`;
@@ -66,7 +66,7 @@ Use contract version `online-research-v1-20260812` and this stable shape:
 
 Allowed todo statuses are `pending`, `in_progress`, `complete`, `blocked`, and `not_applicable`. Every meaningful research iteration appends an object with `iteration`, `todo_ids`, `query_summary`, `outcome`, `new_cache_pages`, and `new_evidence_records`. The last two are non-negative integer counts, never filename or reference arrays. Put useful cache and evidence identifiers in `outcome` or `evidence_refs`.
 
-Increment a todo's `attempts` when an iteration targets it. Stop targeting a gap after three unsuccessful attempts, mark it `blocked`, and preserve it in `open_gaps`.
+Increment a todo's `attempts` for materially different approaches, up to three. Once useful avenues are exhausted, mark the todo `blocked` and record the reason in `open_gaps`. Legacy tasks require exactly three unsuccessful attempts for a blocked todo. Other tasks may report a gap after fewer attempts.
 
 Keep `search_call_count` equal to the exact number of `action: search` records in `cache/research_log.ndjson`, including failed calls. It must remain within the task contract's `max_search_calls`. Treat that value as a ceiling, not a target: stop early when the coverage todos are resolved, but use the available allowance when ambiguity, conflict, multilingual discovery, or source dispersion genuinely requires it.
 
@@ -123,6 +123,8 @@ python3 tools/research_tools.py --task-root <workspace> retrieve \
 
 The command first reuses task-local or global cache content unless `--force-refresh` is supplied. Record the returned `cache_key` and `markdown_path`, then inspect the complete cached Markdown under `cache/pages/`. Do not treat a search-result snippet as final evidence. Use `--force-refresh` only when a cached page is stale or demonstrably defective. Prioritize primary and authoritative sources, while retaining credible secondary sources when they materially fill a gap.
 
+When an authorized retrieval tool delivers a selected PDF as a file inside the task workspace, use `inputs/documents/PDF_EVIDENCE.md` to extract and archive physical pages. Record the original URL, retrieval tool and time. The PDF adapter reads the delivered file and performs no search or download.
+
 ### 3. Archive
 
 Archive the exact cached line ranges that support the task:
@@ -144,7 +146,7 @@ Each meaningful iteration is Search → Retrieve → inspect cached Markdown →
 - `python3 tools/research_tools.py --task-root <workspace> retrieve ...`
 - `python3 tools/research_tools.py --task-root <workspace> archive ...`
 
-Continue until every meaningful todo is complete, blocked after three attempts, or not applicable. Do not stop after one loop merely to return control to the parent.
+Continue until every meaningful todo is complete, blocked with a recorded reason, or not applicable.
 
 ## Freeze and handoff
 
@@ -156,7 +158,7 @@ Before finishing:
 4. Record every cached Markdown page exactly once in `frozen_pages`, using workspace-relative paths and lexicographic order.
 5. Set `frozen_page_count` and `evidence_count` to exact current counts.
 6. Record unresolved gaps and an ISO-8601 `completed_at` value.
-7. Write `<workspace>/research_report.md` with the exact headings `# Research Report`, `## Summary`, `## Evidence`, `## Conflicts and Uncertainty`, and `## Open Gaps`. Make it self-contained, cite cache keys or evidence records, distinguish sourced findings from uncertainty, and do not force it into the codebook output shape.
+7. Write a self-contained `<workspace>/research_report.md` that cites cache keys or evidence records and distinguishes sourced findings from uncertainty. Legacy tasks require the exact headings `# Research Report`, `## Summary`, `## Evidence`, `## Conflicts and Uncertainty`, and `## Open Gaps`.
 8. Run `python3 validate.py research --task-root <workspace>` and correct every failure yourself.
 
 If every search backend is unavailable, record the attempted searches, set `backend_unavailable: true`, preserve the limitation in `open_gaps`, and complete the same freeze protocol. Do not pretend that research succeeded.

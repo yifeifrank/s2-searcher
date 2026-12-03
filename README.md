@@ -6,7 +6,7 @@ S² Searcher is an evidence-preserving research agent for Codex and Claude Code.
 
 Online work supports two acquisition paths without changing that research method. Codex uses its native web search by default while the S² launcher automatically records observable queries, search actions, cited URLs, and optional background source snapshots. The provider path uses explicit search and retrieval APIs and archives exact line-addressable evidence; it remains available for Claude, reproducible provider runs, and projects that need claim-level frozen citations.
 
-This standalone skill, previously named Research Workspace Builder, is an initial `v0.1.0` friend preview by Yifei Zhu. It is also the first skill curated by [S² Forge](https://github.com/yifeifrank/s2-forge). Its conceptual framework is described in the publicly available preprint [“Agentic Framework for Political Biography Extraction”](https://arxiv.org/abs/2603.18010), which remains under review.
+This standalone skill, previously named Research Workspace Builder, is maintained by Yifei Zhu. The current release is [v0.4.0](https://github.com/yifeifrank/s2-searcher/releases/tag/v0.4.0). It is also the first skill curated by [S² Forge](https://github.com/yifeifrank/s2-forge). Its conceptual framework is described in the publicly available preprint [“Agentic Framework for Political Biography Extraction”](https://arxiv.org/abs/2603.18010), which remains under review.
 
 ## Two work modes, one evidence system
 
@@ -59,6 +59,10 @@ Install Python dependencies:
 python3 -m pip install -r assets/workspace-template/requirements.txt
 ```
 
+The [optional PDF evidence adapter](assets/workspace-template/inputs/documents/PDF_EVIDENCE.md) archives excerpts from selected PDFs already available to the task, with physical-page locators and a pinned original. It can use Tesseract for image-only pages. With Claude's default `dontAsk` settings, the operator can run the adapter on a provisioned file or explicitly allow the specific adapter command in the project.
+
+For a completed study with saved Codex search events, [historical replay](assets/workspace-template/README.md#replay-historical-native-returns-offline) can reconstruct eligible search excerpts offline. The optional coder writes a separate result after checking the replay against the original inputs.
+
 ## Install the skill
 
 Ask your agent to install the skill from its canonical repository:
@@ -75,11 +79,9 @@ ln -s /absolute/path/to/s2-searcher \
 
 For Claude Code, install the same directory under `~/.claude/skills/s2-searcher`. Reload the session after installation. Use this repository for new S² Searcher installations. If you have a locally maintained `research-workspace-builder` installation, install S² separately and select it by name. A local builder may contain later fixes or project-specific changes. Use its existing copy for workspaces pinned to it.
 
-### Reconcile local builder changes
+### Upgrade and existing workspaces
 
-Start with safeguards that can be checked on both acquisition paths. This version disables app and plugin discovery by default, stops starting model workers, retries, and optional model coding after an authentication or configured quota stop while allowing active work and its snapshot retrieval to finish, and rejects binary downloads in the text retrieval path. It keeps the existing evidence requirements and identity checks.
-
-Treat changes to acceptance and resume policy as a separate upgrade. Some local v0.3 builder copies distinguish format acceptance from provenance audit, use format as the default for new tasks, support explicit strict acceptance, and retain strict defaults for older contracts. Before adopting that policy here, verify all three paths on native and provider evidence, along with sealed completion and resume for older task identities. Verify separately that a stalled optional API coder leaves research capacity available before adopting independent coder limits. Apply this work to a fresh scaffold first. Existing pinned workspaces need their original launcher to resume or a versioned successor with compatible readers.
+Use the new template for fresh workspaces. Generated workspaces contain their own launcher, prompts and data contracts. Resume pinned studies with their original workspace. Keep original attempt logs and any segment indexes together when archiving a run. For installations configured for explicit skill invocation, preserve that host setting when installing under the new name. See the [release changes](CHANGELOG.md).
 
 ## Start with one prompt
 

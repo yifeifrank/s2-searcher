@@ -7,6 +7,7 @@
   "codebook_path": "inputs/codebook.json",
   "output_schema_path": "schemas/final_report.schema.json",
   "coder_mode_default": "none",
+  "validation_policy": "format",
   "permissions": {
     "codex_sandbox_mode": "workspace-write",
     "codex_approval_policy": "never",

@@ -5,6 +5,7 @@ import asyncio
 import copy
 import json
 import os
+import stat
 import subprocess
 import sys
 import tempfile
@@ -18,7 +19,9 @@ sys.path.insert(0, str(ROOT))
 import api_coder
 import batch
 from router import route_contract
+from tools.historical_replay import make_replay
 from tools.native_search_capture import verify_returned_search_results
+from tools.task_integrity import seal_completion, verify_completion
 
 
 def search_event(item_id: str, **fields) -> bytes:
@@ -40,6 +43,23 @@ class NativeSearchReturnsTests(unittest.TestCase):
             self.task, output, "metadata" if snapshot_status == "not_requested" else "snapshot",
             "fixture", 1, snapshots, batch.ProcessRegistry(),
         ))
+
+    def prepare_coder_task(self, task: Path, extra_event: bytes) -> Path:
+        self.task = task
+        framework = json.loads((ROOT / "framework.json").read_text())
+        contract = batch.contract_from_row({
+            "task_id": "example", "objective": "Test delivered search returns", "route": "online_agent", "coder_mode": "api",
+        }, 0, framework)
+        decision = route_contract(contract, framework)
+        batch.apply_runtime_search_mode(decision, "codex", "native")
+        batch.setup_task(task, contract, decision)
+        attempt = task / "session.attempt-1.log"
+        with attempt.open("wb") as log:
+            subprocess.run([sys.executable, str(ROOT / "tests/fixtures/fake_worker.py"), str(task), str(ROOT), "native"],
+                           input=b"", stdout=log, check=True)
+            log.write(extra_event)
+        self.finalize([attempt], snapshot_status="error")
+        return attempt
 
     def test_structured_results_preserve_exact_text_and_attempt_provenance(self) -> None:
         first = self.task / "session.attempt-1.log"
@@ -68,13 +88,11 @@ class NativeSearchReturnsTests(unittest.TestCase):
         self.assertEqual(result["result_location"], "item.results[0]")
         self.assertEqual(later["returned_results"][0]["result_location"], "item.action.results[0]")
         self.assertEqual(original["returned_results"][2]["source_url"], None)
-        context = api_coder.native_search_context(self.task, 3000)
-        self.assertEqual(context["omitted_result_count"], 0)
-        self.assertEqual([row["representation"] for row in context["results"]],
-                         ["search_result_excerpt", "search_result_excerpt", "search_result_metadata", "search_result_metadata"])
-        self.assertEqual(context["results"][0]["snapshot_status"], "error")
-        self.assertEqual(context["results"][2]["returned_text"], {})
-        self.assertEqual(context["results"][3]["snapshot_status"], "unknown")
+        evidence = []
+        omitted = api_coder.add_search_evidence(evidence, api_coder.native_search_excerpts(self.task), 3000)
+        self.assertEqual(omitted, 0)
+        self.assertEqual([row["content_kind"] for row in evidence], ["search_result_excerpt", "search_result_excerpt"])
+        self.assertEqual(evidence[0]["search_provenance"][0]["snapshot_status"], "error")
 
     def test_payload_selection_uses_whole_rows_within_coding_budget(self) -> None:
         self.finalize(search_event("first", results=[
@@ -83,10 +101,13 @@ class NativeSearchReturnsTests(unittest.TestCase):
         ]))
         archive_path = self.task / "cache/native_searches.ndjson"
         archive = archive_path.read_bytes()
-        context = api_coder.native_search_context(self.task, 500)
-        self.assertEqual(context["omitted_result_count"], 1)
-        self.assertEqual(context["results"][0]["returned_text"], {"snippet": "Small full passage."})
-        self.assertLessEqual(len(json.dumps(context, ensure_ascii=False)), 500)
+        evidence = []
+        excerpts = api_coder.native_search_excerpts(self.task)
+        limit = len(json.dumps(excerpts[-1][1], ensure_ascii=False))
+        omitted = api_coder.add_search_evidence(evidence, excerpts, limit)
+        self.assertEqual(omitted, 1)
+        self.assertEqual([row["archived_text"] for row in evidence], ["Small full passage."])
+        self.assertLessEqual(len(json.dumps(evidence, ensure_ascii=False)) - 2, limit)
         self.assertEqual(archive_path.read_bytes(), archive)
 
     def test_metadata_only_event_keeps_legacy_receipt_shape(self) -> None:
@@ -94,7 +115,34 @@ class NativeSearchReturnsTests(unittest.TestCase):
         archive = api_coder.load_ndjson(self.task / "cache/native_searches.ndjson")
         self.assertNotIn("returned_results", archive[0])
         verify_returned_search_results(self.task, archive)
-        self.assertIsNone(api_coder.native_search_context(self.task, 1000))
+        self.assertEqual(api_coder.native_search_excerpts(self.task), [])
+
+    def test_same_source_exact_coverage_merges_provenance_and_preserves_other_sources(self) -> None:
+        self.finalize(search_event("returned", results=[
+            {"url": "https://example.test/source", "snippet": "Exact passage", "description": "Exact passage"},
+            {"url": "https://example.test/source", "excerpt": "A second passage from the same source."},
+            {"url": "https://example.test/source", "snippet": "A second passage"},
+            {"url": "https://elsewhere.test/source", "snippet": "Exact passage"},
+            {"url": "https://example.test/source", "title": "Metadata only"},
+        ]), snapshot_status="error")
+        evidence = [{
+            "source_url": "https://EXAMPLE.test/source#page=3", "content_kind": "source_text",
+            "archived_text": "Page opening. Exact passage. Page closing.",
+            "cache_key": "page-key", "start_line": 4, "end_line": 7, "pdf_page": 3,
+        }]
+        omitted = api_coder.add_search_evidence(evidence, api_coder.native_search_excerpts(self.task), 10000)
+        self.assertEqual(omitted, 0)
+        self.assertEqual(len(evidence), 3)
+        self.assertEqual(evidence[0]["pdf_page"], 3)
+        self.assertEqual({trace["text_field"] for trace in evidence[0]["search_provenance"]}, {"snippet", "description"})
+        for trace in evidence[0]["search_provenance"]:
+            start, end = trace["archived_text_span"]
+            self.assertEqual(evidence[0]["archived_text"][start:end], "Exact passage")
+        self.assertEqual(evidence[1]["archived_text"], "A second passage from the same source.")
+        self.assertEqual(len(evidence[1]["search_provenance"]), 2)
+        self.assertNotIn("start_line", evidence[1])
+        self.assertEqual(evidence[2]["source_url"], "https://elsewhere.test/source")
+        self.assertEqual(evidence[2]["archived_text"], "Exact passage")
 
     def test_archive_bounds_apply_to_returned_results(self) -> None:
         output = search_event("first", results=[{"title": str(index)} for index in range(4)])
@@ -122,22 +170,9 @@ class NativeSearchReturnsTests(unittest.TestCase):
 
     def test_api_coder_receives_unavailable_original_without_inventing_page_text(self) -> None:
         task = self.task / "example"
-        self.task = task
-        framework = json.loads((ROOT / "framework.json").read_text())
-        contract = batch.contract_from_row({
-            "task_id": "example", "objective": "Test delivered search returns", "route": "online_agent", "coder_mode": "api",
-        }, 0, framework)
-        decision = route_contract(contract, framework)
-        batch.apply_runtime_search_mode(decision, "codex", "native")
-        batch.setup_task(task, contract, decision)
-        attempt = task / "session.attempt-1.log"
-        with attempt.open("wb") as log:
-            subprocess.run([sys.executable, str(ROOT / "tests/fixtures/fake_worker.py"), str(task), str(ROOT), "native"],
-                           input=b"", stdout=log, check=True)
-            log.write(search_event("returned", action={"type": "open_page"}, results=[{
-                "url": "https://example.test/source", "snippet": "Only the observed\u2028search\u2029result\u0085text.",
-            }]))
-        self.finalize([attempt], snapshot_status="error")
+        attempt = self.prepare_coder_task(task, search_event("returned", action={"type": "open_page"}, results=[{
+            "url": "https://example.test/source", "snippet": "Only the observed\u2028search\u2029result\u0085text.",
+        }, {"title": "Unattributed", "text": "Text without an identified source."}]))
         response = mock.Mock(output_text=json.dumps(
             {"final_output": {"replace_me": None}, "summary": "Fixture", "open_gaps": []},
         ))
@@ -180,11 +215,73 @@ class NativeSearchReturnsTests(unittest.TestCase):
                     api_coder.execute(task, ROOT)
         client.return_value.responses.create.assert_called_once()
         payload = json.loads(client.return_value.responses.create.call_args.kwargs["input"])
-        returned = payload["native_search_returns"]["results"][0]
-        self.assertEqual(returned["returned_text"], {"snippet": "Only the observed\u2028search\u2029result\u0085text."})
-        self.assertEqual(returned["snapshot_status"], "error")
-        self.assertEqual(payload["archived_evidence"], [])
+        self.assertNotIn("native_search_returns", payload)
+        returned, = payload["archived_evidence"]
+        self.assertEqual(returned["archived_text"], "Only the observed\u2028search\u2029result\u0085text.")
+        self.assertEqual(returned["search_provenance"][0]["snapshot_status"], "error")
+        self.assertNotIn("start_line", returned)
         self.assertFalse(list((task / "cache/pages").glob("*.md")))
+
+    def test_historical_coder_verifies_originals_and_excludes_mixed_raw_outputs(self) -> None:
+        base = self.task
+        original = base / "example"
+        source_url = "https://example.test/source"
+        self.prepare_coder_task(original, search_event("live", action={"type": "open_page"}, results=[
+            {"url": source_url, "snippet": "Repeated exact passage."},
+        ]))
+        prior = original / "api" / "coder_request.json"
+        prior.parent.mkdir(exist_ok=True)
+        prior.write_text(json.dumps({"input": {"archived_evidence": [{"archived_text": "Repeated exact passage."}]}}))
+        seal_completion(original)
+        transcript = base / "provider-transcript.jsonl"
+        mixed = [
+            {"type": "custom_tool_call", "call_id": "mixed", "name": "functions.exec",
+             "input": "await tools.web__run({search_query: []}); await tools.exec_command({});"},
+            {"type": "custom_tool_call_output", "call_id": "mixed", "output": "Ambiguous private fixture text."},
+        ]
+        original_transcript = search_event("historical", results=[
+            {"url": source_url, "snippet": "Repeated exact passage."},
+            {"url": source_url, "snippet": "New exact passage."},
+            {"title": "Unattributed", "snippet": "Another unattributed fixture text."},
+        ]) + b"".join((json.dumps({"type": "response_item", "payload": item}) + "\n").encode() for item in mixed)
+        transcript.write_bytes(original_transcript)
+        receipt = make_replay(original, [transcript], prior)
+        self.assertTrue(any(row["representation"] == "historical_tool_return" for row in receipt["results"]))
+        receipt_path = base / "receipt.json"
+        receipt_path.write_text(json.dumps(receipt))
+        replay_output = base / "replay-code"
+        arguments = dict(historical_replay=receipt_path, historical_transcripts=[transcript],
+                         historical_prior_coder_request=prior, replay_output=replay_output)
+        response = mock.Mock(output_text=json.dumps(
+            {"final_output": {"replace_me": None}, "summary": "Replay fixture", "open_gaps": []},
+        ))
+        response.model_dump.return_value = {"id": "fixture"}
+        client = mock.Mock()
+        client.return_value.responses.create.return_value = response
+        with mock.patch.dict(sys.modules, {"openai": SimpleNamespace(OpenAI=client)}), mock.patch.dict(os.environ, {
+            "EVIDENCE_CODER_MODEL": "synthetic", "EVIDENCE_CODER_API_KEY": "test-only-placeholder",
+        }):
+            transcript.write_bytes(original_transcript + b"\n")
+            with self.assertRaisesRegex(ValueError, "replay"):
+                api_coder.execute(original, ROOT, **arguments)
+            self.assertFalse(replay_output.exists())
+            transcript.write_bytes(original_transcript)
+            result = api_coder.execute(original, ROOT, **arguments)
+            with self.assertRaisesRegex(ValueError, "new directory"):
+                api_coder.execute(original, ROOT, **arguments)
+        client.return_value.responses.create.assert_called_once()
+        submitted = client.return_value.responses.create.call_args.kwargs["input"]
+        payload = json.loads(submitted)
+        evidence = {row["archived_text"]: row for row in payload["archived_evidence"]}
+        self.assertEqual(set(evidence), {"Repeated exact passage.", "New exact passage."})
+        self.assertEqual({p["kind"] for p in evidence["Repeated exact passage."]["search_provenance"]},
+                         {"codex_native_event", "historical_replay"})
+        self.assertNotIn("Ambiguous private fixture text.", submitted)
+        self.assertEqual(result["evidence_file"], "api/coder_request.json")
+        if os.name != "nt":
+            self.assertEqual(stat.S_IMODE(replay_output.stat().st_mode), 0o700)
+        self.assertTrue((replay_output / "output/final_report.json").is_file())
+        verify_completion(original)
 
 
 if __name__ == "__main__":

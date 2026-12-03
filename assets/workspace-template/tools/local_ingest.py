@@ -9,8 +9,12 @@ import json
 import sys
 from pathlib import Path
 
-from research_tools import log_action, lookup_cache, normalize_url, store_cache, task_paths, verify_cached_page
 from urllib.parse import urlparse
+
+from research_tools import (
+    contained, log_action, lookup_cache, lookup_cache_key, normalize_url,
+    store_cache, task_paths, verify_cached_page,
+)
 
 
 TEXT_SUFFIXES = {
@@ -60,12 +64,27 @@ def command_ingest(args: argparse.Namespace) -> int:
     content_kind = getattr(args, "content_kind", "source_text")
     backend = (getattr(args, "capture_backend", None) or "native_capture") if source_url else "local_ingest"
     markdown = f"# {title}\n\nSource: {canonical_url}\nContent kind: {content_kind}\n\n{text}"
-    record = store_cache(paths, canonical_url, markdown, backend, content_kind=content_kind,
-                         metadata={"source_path": str(source), "source_sha256": hashlib.sha256(raw).hexdigest()},
-                         share=bool(getattr(args, "share_with_library", False)))
+    source_hash = hashlib.sha256(raw).hexdigest()
+    shared = bool(getattr(args, "share_with_library", False))
+    cache_hit = bool(
+        existing and not args.force_refresh
+        and existing.get("page_sha256") == hashlib.sha256(markdown.encode("utf-8")).hexdigest()
+        and existing.get("source_sha256") == source_hash and existing.get("source_path") == str(source)
+        and existing.get("backend") == backend and existing.get("content_kind") == content_kind
+    )
+    if cache_hit and shared:
+        global_record = lookup_cache_key(paths.global_index, existing["cache_key"])
+        cache_hit = bool(global_record)
+        if global_record:
+            global_page = contained(paths.global_pages, paths.global_pages / f"{existing['cache_key']}.md")
+            verify_cached_page(global_page, global_record)
+    if cache_hit:
+        record = existing
+    else:
+        record = store_cache(paths, canonical_url, markdown, backend, content_kind=content_kind,
+                             metadata={"source_path": str(source), "source_sha256": source_hash}, share=shared)
     cache_key = record["cache_key"]
     rel_path = record["markdown_path"]
-    cache_hit = bool(existing and existing["cache_key"] == cache_key and not args.force_refresh)
     verify_cached_page(paths, record)
     log_action(
         paths,
@@ -83,7 +102,7 @@ def command_ingest(args: argparse.Namespace) -> int:
             {
                 "status": "success",
                 "cache_hit": cache_hit,
-                "shared_with_library": bool(getattr(args, "share_with_library", False)),
+                "shared_with_library": shared,
                 "source": "external_capture" if source_url else "local_document",
                 "backend": backend,
                 "content_kind": content_kind,

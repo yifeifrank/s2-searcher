@@ -14,21 +14,24 @@ EXCLUDED_FILES = {".env", ".DS_Store"}
 
 
 def included_files() -> list[Path]:
-    files: list[Path] = []
-    for path in ROOT.rglob("*"):
-        relative = path.relative_to(ROOT)
-        if any(part in EXCLUDED_DIRS for part in relative.parts):
-            continue
-        credential_file = path.name.startswith(".env.") and path.name != ".env.example"
+    manifest = ROOT / "scripts" / "release-files.txt"
+    names = manifest.read_text(encoding="utf-8").splitlines()
+    if not names or names != sorted(set(names)):
+        raise ValueError("Release inventory must contain unique sorted paths")
+    files = []
+    for name in names:
+        relative = Path(name)
+        path = ROOT / relative
         if (
-            not path.is_file()
-            or path.name in EXCLUDED_FILES
-            or credential_file
-            or path.suffix == ".pyc"
+            relative.is_absolute() or relative.as_posix() != name or ".." in relative.parts
+            or any(part in EXCLUDED_DIRS for part in relative.parts)
+            or path.name in EXCLUDED_FILES or path.suffix in {".pyc", ".skill"}
+            or (path.name.startswith(".env.") and path.name != ".env.example")
+            or not path.is_file() or path.resolve() != path
         ):
-            continue
+            raise ValueError(f"Invalid file in public release inventory: {name}")
         files.append(path)
-    return sorted(files, key=lambda path: path.relative_to(ROOT).as_posix())
+    return files
 
 
 def package(output_dir: Path) -> Path:

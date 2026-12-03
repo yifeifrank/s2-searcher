@@ -17,6 +17,10 @@
   ],
   "properties": {
     "contract_version": {"type": "string"},
+    "validation_policy": {
+      "enum": ["format", "strict"],
+      "description": "Format acceptance with a separate provenance audit, or strict acceptance requiring that audit. Omitted in legacy contracts."
+    },
     "task_id": {"type": "string", "minLength": 1},
     "objective": {"type": "string", "minLength": 1},
     "instructions_path": {

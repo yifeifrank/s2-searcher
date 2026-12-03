@@ -21,6 +21,16 @@ def event(value: dict) -> bytes:
     return (json.dumps(value) + "\n").encode()
 
 
+WORKLOG_DIAGNOSTIC = (
+    b"2026-11-21T13:59:16.407297Z ERROR codex_core::tools::router: "
+    b"error=apply_patch verification failed: Failed to find expected lines in /task/searcher_worklog.json:\n"
+)
+WORKLOG_FRAGMENT = (
+    b'    {"id":"T01","category":"test","objective":"fixture","status":"pending",'
+    b'"attempts":[],"evidence_refs":[],"notes":""},\n'
+)
+
+
 class OutputMemoryTests(unittest.TestCase):
     def test_dotenv_limits_are_loaded_before_execution(self):
         try:
@@ -138,6 +148,79 @@ class OutputMemoryTests(unittest.TestCase):
             self.assertNotEqual(rc, 0)
             self.assertTrue(output.capture_errors)
 
+    def test_event_and_diagnostic_pipes_remain_separate_on_resume(self):
+        first = event({"type": "thread.started", "thread_id": "fixture-thread"})
+        last = event({"type": "turn.completed", "usage": {"input_tokens": 2, "output_tokens": 3}}).rstrip(b"\n")
+        stdout = first + last
+        diagnostics = (
+            b"error: HTTP 429 rate limit\n" + WORKLOG_DIAGNOSTIC + WORKLOG_FRAGMENT
+            + event({"type": "thread.started", "thread_id": "not-an-event-on-stderr"})
+        )
+        code = (
+            f"import sys; sys.stdout.buffer.write({first[:10]!r}); sys.stdout.buffer.flush(); "
+            f"sys.stderr.buffer.write({diagnostics!r}); "
+            "sys.stderr.buffer.write((b'x'*4095+b'\\n')*32); sys.stderr.buffer.flush(); "
+            f"sys.stdout.buffer.write({stdout[10:]!r})"
+        )
+        stderr = diagnostics + (b"x" * 4095 + b"\n") * 32
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "session.attempt-1.log"
+            rc, live, timed_out = asyncio.run(batch.run_process(
+                [sys.executable, "-c", code], None, 5, batch.ProcessRegistry(), path))
+            self.assertEqual(rc, 0, live.capture_errors)
+            self.assertFalse(timed_out)
+            self.assertEqual(path.read_bytes(), stdout)
+            self.assertEqual(path.with_name(path.name + ".stderr").read_bytes(), stderr)
+            aggregate = path.with_name("session.log")
+            batch.combine_output_logs([path], aggregate)
+            for output in (live, batch.read_output_log(path), batch.read_output_log(aggregate)):
+                self.assertFalse(output.capture_errors)
+                self.assertEqual(output.output_bytes, len(stdout) + len(stderr))
+                meta = batch.parse_session_events(output)
+                self.assertEqual(meta["session_ref"], "fixture-thread")
+                self.assertEqual(meta["usage"]["total_tokens"], 5)
+                self.assertIn("rate_limit", batch.extract_api_warnings(output, meta)["api_warning_categories"])
+
+    def test_legacy_resume_accepts_only_recognized_worklog_diagnostics(self):
+        first = event({"type": "thread.started", "thread_id": "legacy-thread"})
+        last = event({"type": "turn.completed", "usage": {"input_tokens": 1, "output_tokens": 2}})
+        diagnostic = WORKLOG_DIAGNOSTIC + WORKLOG_FRAGMENT * 3
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "session.attempt-1.log"
+            path.write_bytes(first + diagnostic + last)
+            replayed = batch.read_output_log(path)
+            self.assertFalse(replayed.capture_errors)
+            self.assertEqual(batch.parse_session_events(replayed)["session_ref"], "legacy-thread")
+            self.assertEqual(batch.parse_session_events(replayed)["usage"]["total_tokens"], 3)
+            malformed_cases = (
+                WORKLOG_FRAGMENT,
+                WORKLOG_DIAGNOSTIC + b'    {"type":"turn.completed"},\n',
+                WORKLOG_DIAGNOSTIC + b'    {"id":"T01","category":"truncated"\n',
+                diagnostic + last + WORKLOG_FRAGMENT,
+            )
+            for fragment in malformed_cases:
+                with self.subTest(fragment=fragment):
+                    path.write_bytes(first + fragment + last)
+                    self.assertTrue(batch.read_output_log(path).capture_errors)
+
+    def test_stdout_stays_strict_and_both_pipes_retain_oversized_records(self):
+        with tempfile.TemporaryDirectory() as temporary, patch.object(batch, "EVENT_RECORD_BYTES", 1024):
+            for stream, payload, reason in (
+                ("stdout", WORKLOG_DIAGNOSTIC + WORKLOG_FRAGMENT, "Extra data"),
+                ("stdout", b'{"type":\n', "Runtime event audit failed"),
+                ("stderr", b"x" * 4096 + b"\n", "Runtime output record exceeds"),
+            ):
+                with self.subTest(stream=stream, reason=reason):
+                    path = Path(temporary) / (reason.replace(" ", "-") + ".log")
+                    code = f"import sys; sys.{stream}.buffer.write({payload!r})"
+                    rc, live, _ = asyncio.run(batch.run_process(
+                        [sys.executable, "-c", code], None, 5, batch.ProcessRegistry(), path))
+                    self.assertNotEqual(rc, 0)
+                    for output in (live, batch.read_output_log(path)):
+                        self.assertTrue(any(reason in error for error in output.capture_errors))
+                    captured = path if stream == "stdout" else path.with_name(path.name + ".stderr")
+                    self.assertEqual(captured.read_bytes(), payload)
+
     def test_child_identity_limit_fails_instead_of_silently_truncating(self):
         with patch.object(batch, "EVENT_CHILD_LIMIT", 2):
             capture = batch.OutputCapture()
@@ -212,7 +295,7 @@ class FullLauncherTests(unittest.TestCase):
             self.assertEqual(result["total_tokens"], 10)
             first = (task / "session.attempt-1.log").read_bytes()
             second = (task / "session.attempt-2.log").read_bytes()
-            self.assertEqual((task / "session.log").read_bytes(), first + second)
+            self.assertEqual(b"".join(batch.iter_output_log_chunks(task / "session.log")), first + second)
             self.assertEqual(calls[1][2], "synthetic-native")
             def require_new_attempt(*args):
                 return (len(calls) >= 3, "force synthetic continuation")
@@ -222,9 +305,54 @@ class FullLauncherTests(unittest.TestCase):
             self.assertEqual((task / "session.attempt-1.log").read_bytes(), first)
             self.assertEqual((task / "session.attempt-2.log").read_bytes(), second)
             third = (task / "session.attempt-3.log").read_bytes()
-            self.assertEqual((task / "session.log").read_bytes(), first + second + third)
+            self.assertEqual(b"".join(batch.iter_output_log_chunks(task / "session.log")), first + second + third)
             searches = [json.loads(line) for line in (task / "cache/native_searches.ndjson").read_text().splitlines()]
             self.assertEqual([item["event_id"] for item in searches], ["search-1", "search-2", "search-3"])
+
+    def test_legacy_mixed_attempt_resumes_the_same_worker_session(self):
+        row = {"task_id": "legacy", "objective": "Synthetic public topic", "route": "online_agent"}
+        start = event({"type": "thread.started", "thread_id": "existing-thread"})
+        finish = event({"type": "turn.completed", "usage": {"input_tokens": 2}})
+        sessions = []
+        with tempfile.TemporaryDirectory() as temporary:
+            tasks = Path(temporary)
+            task = tasks / row["task_id"]
+
+            def command(model, task_root, session_ref, *args, **kwargs):
+                sessions.append(session_ref)
+                code = (
+                    "import pathlib,sys; sys.stdin.read(); "
+                    f"pathlib.Path({str(task_root / 'research_report.md')!r}).write_text('Synthetic report'); "
+                    f"sys.stdout.buffer.write({start + finish!r}); "
+                    f"sys.exit({0 if session_ref else 23})"
+                )
+                return [sys.executable, "-c", code]
+
+            def validate(workspace, stage):
+                return ((workspace / "research_report.md").is_file(), "synthetic validation")
+
+            args = self.args()
+            args.codex_search_mode = "provider"
+            first = self.execute(tasks, row, args, command, validate)
+            self.assertEqual(first["status"], "fail", first)
+
+            attempt = task / "session.attempt-1.log"
+            old_transcript = start + WORKLOG_DIAGNOSTIC + WORKLOG_FRAGMENT + finish
+            attempt.write_bytes(old_transcript)
+            attempt.with_name(attempt.name + ".stderr").unlink()
+            aggregate = task / "session.log"
+            batch.output_log_index_path(aggregate).unlink()
+            aggregate.write_bytes(old_transcript)
+
+            args.resume = True
+            resumed = self.execute(tasks, row, args, command, validate)
+            self.assertEqual(resumed["status"], "pass", resumed)
+            self.assertEqual(sessions, ["", "existing-thread"])
+            self.assertEqual(resumed["total_tokens"], 4)
+            self.assertFalse(resumed["output_audit_errors"])
+            self.assertEqual(attempt.read_bytes(), old_transcript)
+            self.assertEqual(aggregate.read_bytes(), old_transcript)
+            self.assertTrue((task / "session.attempt-2.log").is_file())
 
     def test_direct_api_pretty_json_is_not_a_runtime_audit_failure(self):
         row = {"task_id": "direct", "objective": "Synthetic compact evidence", "route": "direct_api", "inline_text": "test"}
@@ -236,7 +364,7 @@ class FullLauncherTests(unittest.TestCase):
             self.assertEqual(result["status"], "pass", result)
             self.assertFalse(result["output_audit_errors"])
             attempt = tasks / "direct/session.attempt-1.log"
-            self.assertEqual(attempt.read_bytes(), (tasks / "direct/session.log").read_bytes())
+            self.assertEqual(attempt.read_bytes(), b"".join(batch.iter_output_log_chunks(tasks / "direct/session.log")))
 
     def test_invalid_agent_record_stops_automatic_retries(self):
         row = {"task_id": "bad-agent", "objective": "Synthetic public topic", "route": "online_agent"}

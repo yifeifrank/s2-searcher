@@ -23,7 +23,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--native-archive-mode", choices=("snapshot", "metadata"), default="snapshot",
-        help="Preserve native-search metadata only, or also cache source pages in the background",
+        help="Preserve search events and exposed result text, optionally also snapshot source pages",
     )
     parser.add_argument(
         "--native-retriever-backend", choices=("jina", "firecrawl", "exa", "direct"), default="jina",
@@ -33,6 +33,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--task-id", default="", help="Stable task folder name; generated from the question by default")
     parser.add_argument("--tasks-dir", default="tasks/inquiries")
     parser.add_argument("--model", default="")
+    parser.add_argument(
+        "--research-effort", choices=batch.RESEARCH_EFFORTS, default="",
+        help="Override the Codex research worker's reasoning effort",
+    )
     parser.add_argument("--local-only", action="store_true", help="Use only workspace-library and local evidence; disable web search")
     parser.add_argument("--multilingual", action="store_true")
     parser.add_argument("--max-search-calls", type=int, default=None)
@@ -121,6 +125,7 @@ def execution_args(args: argparse.Namespace, framework: dict) -> argparse.Namesp
         native_retriever_backend=args.native_retriever_backend,
         native_retrieval_timeout_sec=args.native_retrieval_timeout_sec,
         model=args.model,
+        research_effort=getattr(args, "research_effort", ""),
         coder_mode=None,
         retries=args.retries,
         resume=args.resume,

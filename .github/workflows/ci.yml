@@ -23,7 +23,11 @@ jobs:
           python-version: ${{ matrix.python-version }}
           cache: pip
       - name: Install dependencies
-        run: python -m pip install -r assets/workspace-template/requirements.txt
+        run: python -m pip install -r assets/workspace-template/requirements.txt -r assets/workspace-template/requirements-pdf.txt
+      - name: Install OCR test dependency
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y tesseract-ocr
       - name: Run release checks
         run: python scripts/release_check.py
 

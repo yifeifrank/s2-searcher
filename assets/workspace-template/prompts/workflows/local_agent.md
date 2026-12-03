@@ -15,9 +15,11 @@ Use this workflow when the route decision selects `local_agent` for a fixed loca
 
    Add `--share-with-library` only when the user intends that local source to be reusable by later tasks in this workspace.
 
+   For a selected PDF in the declared collection, follow `inputs/documents/PDF_EVIDENCE.md`. Inspect the cached physical pages and archive the supporting lines using `tools/pdf_ingest.py archive`.
+
 6. Inspect cached Markdown and archive source-linked line ranges through `tools/research_tools.py archive`.
 7. Track conflicts, missing fields, and identity or case ambiguity.
-8. Write `<workspace>/research_report.md` with `# Research Report`, `## Summary`, `## Evidence`, `## Conflicts and Uncertainty`, and `## Open Gaps`. Cite cache keys or evidence records and keep missing information explicit.
+8. Write `<workspace>/research_report.md`, citing cache keys or evidence records and keeping missing information explicit. If the contract omits `validation_policy`, use the legacy headings `# Research Report`, `## Summary`, `## Evidence`, `## Conflicts and Uncertainty`, and `## Open Gaps`.
 9. Freeze `cache/pages/*.md`, `cache/cache_index.jsonl`, `cache/research_log.ndjson`, `evidence.ndjson`, and `research_report.md`.
 10. Run `python3 validate.py research --task-root <workspace>` and correct failures before completion.
 

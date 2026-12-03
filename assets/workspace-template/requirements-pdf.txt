@@ -1,0 +1,3 @@
+# Optional PDF evidence, including rendering for an external Tesseract install.
+pypdfium2>=4.30
+Pillow>=10.1

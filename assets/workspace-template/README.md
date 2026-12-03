@@ -64,7 +64,7 @@ python3 -m pip install -r requirements.txt
 
 On Windows, activate with `.venv\\Scripts\\activate`.
 
-Codex online tasks use native search by default. The agent keeps the full planning, source-evaluation, corroboration, conflict, gap, and reporting workflow, but it does not spend context calling archive tools. After each turn, the launcher automatically records every observable native search action and cited URL. It also snapshots those URLs through Jina by default. Anonymous Jina retrieval needs no credential; set `JINA_API_KEY` only for a higher service limit, choose `--native-archive-mode metadata` to keep URLs without page snapshots, or select another `--native-retriever-backend`.
+Codex online tasks use native search by default. The agent keeps the full planning, source-evaluation, corroboration, conflict, gap, and reporting workflow, but it does not spend context calling archive tools. After each turn, the launcher automatically records every observable native search action and cited URL. It also snapshots those URLs through Jina by default. Anonymous Jina retrieval needs no credential; set `JINA_API_KEY` only for a higher service limit, choose `--native-archive-mode metadata` to retain search events and exposed excerpts without taking page snapshots, or select another `--native-retriever-backend`.
 
 Claude and explicitly provider-backed Codex tasks use the original line-addressable workflow. Copy `.env.example` to `.env` and fill only the services you intend to use. Never commit `.env`. The sample configuration recommends Firecrawl for search and Exa for retrieval. Check the variables without network calls using `python3 tools/provider_smoke_check.py`, then add `--live` for one small end-to-end provider test. Select this path for Codex with `--codex-search-mode provider`.
 
@@ -136,6 +136,8 @@ For a real agent batch, remove `--dry-run` and choose `--runtime codex` or `--ru
 
 Each local or online row is one complete standalone research session and launches no child agents.
 
+Use `--research-effort high` to override the Codex research worker's reasoning effort. The Study manifest's `research_effort` field takes precedence over the CLI option. Inquiry accepts the same CLI option. Choose an effort supported by the selected model. The launcher records explicit effort in `input_identity.json` and in each research attempt's session receipt. The optional API coder retains its own `EVIDENCE_CODER_REASONING_EFFORT` setting.
+
 To run inside an externally isolated container or VM with session permissions bypassed, add `--unsafe-unattended`. The batch summary records whether this unsafe opt-in was used.
 
 The default standalone-session allowance is deliberately generous: 40 search calls and 3,600 seconds. Override `max_search_calls` and `max_runtime_seconds` in a task contract or add those columns to a manifest when a case needs a different ceiling. These values are limits, not targets; a completed evidence plan should finish early.
@@ -149,12 +151,41 @@ The research strategy is shared. Both paths plan coverage, search iteratively, f
 For Codex-native search, no agent archival command is required. The launcher creates:
 
 ```text
-<task>/cache/native_searches.ndjson  # observable queries and search actions
+<task>/cache/native_searches.ndjson  # observable queries, actions and structured returns
 <task>/cache/native_sources.ndjson   # deduplicated URLs and snapshot status
 <task>/cache/pages/*.md              # optional background snapshots
 ```
 
 Native source metadata is required. Background snapshots default to Jina and are best effort; they happen after the model turn, so the current Codex session can rely on its optimized native-search context rather than rereading local copies. Visible original URLs in `research_report.md` are automatically merged into the source record. Native mode does not invent line citations for content the launcher cannot observe.
+
+### Replay historical native returns offline
+
+Run this command from the generated workspace or use its absolute tool path. Supply the original task and the specific raw Codex JSONL files that belong to it. The result is a new JSON receipt outside the task workspace. Choose an existing directory restricted to your account. On Unix, a private directory has mode `0700` and the command creates the receipt with mode `0600`. On Windows, use a directory whose access permissions restrict it to your account.
+
+```bash
+python3 tools/historical_replay.py --task-root <original-task> \
+  --transcript <first-raw-transcript.jsonl> --transcript <second-raw-transcript.jsonl> \
+  --prior-coder-request <original-coder-request.json> --output <new-replay-receipt.json>
+```
+
+The command makes no network requests and leaves the frozen task, transcripts and prior request untouched. Use another path for each receipt. It handles structured completed search events and explicitly matched native search calls in raw rollout logs, including deferred replies linked by their cell identifier within the same file. Unknown or ambiguous calls are excluded. The receipt binds to the original task contract, route and any report, and records the transcript hashes, physical reply lines and raw byte hashes.
+
+Structured results retain their explicit source URL and returned wording. Unsegmented tool output is kept as a literal block for offline review. Only source-attributed excerpts from verified structured results are eligible for optional coding. Mixed calls record the observed operations without assigning each block to an individual operation. Returned text remains distinct from independently inspected page content.
+
+Provide `--prior-coder-request` to compare exact returned strings with the actual earlier request's `input`. A whole string absent from that input is marked new, including when it partly overlaps an older passage. This measures literal input coverage. Its result alone cannot establish a new factual claim. Omit the flag if the earlier request is unavailable. Replay will then mark coverage unknown. Review the receipt before any separate coding step and retain the original input files if you want to verify the receipt later.
+
+To explicitly request one API coding call on a reviewed receipt, use the original sealed `coder_mode=api` task, the exact transcripts in receipt order, and the earlier coder request used to produce the receipt. Choose a new output directory outside the original task.
+
+```bash
+python3 api_coder.py --task-root <original-task> \
+  --historical-replay <reviewed-replay-receipt.json> \
+  --historical-transcript <first-raw-transcript.jsonl> --historical-transcript <second-raw-transcript.jsonl> \
+  --historical-prior-coder-request <original-coder-request.json> --replay-output <new-output-directory>
+```
+
+This mode regenerates the receipt from the supplied inputs before coding and creates a separate request, response, and result. Unix output directories are owner-only. On Windows, select a parent with a private ACL. The original sealed task stays intact. The coder receives one `archived_evidence` list with archived page or PDF passages and source-attributed search excerpts. A passage already covered by verified text from the same source carries both provenances. Metadata-only results and unsegmented historical tool outputs stay in their receipts.
+
+### Provider and local evidence
 
 The provider path uses the preserved research-tool interface:
 
@@ -174,6 +205,8 @@ python3 tools/local_ingest.py --task-root <task> --path inputs/documents/file.md
 
 Add `--share-with-library` when the user intends that local source to be discoverable by later tasks in this workspace.
 
+Use the [optional PDF evidence adapter](inputs/documents/PDF_EVIDENCE.md) for selected PDFs in a declared local collection or already delivered by authorized online retrieval. It preserves the original PDF and archives exact lines with physical-page and extraction provenance. With Claude's default `dontAsk` settings, the operator can provision the authorized file and run the adapter, or explicitly allow the specific adapter command in the project.
+
 Canonical provider artifacts are `<task>/cache/cache_index.jsonl`, `<task>/cache/research_log.ndjson`, `<task>/cache/pages/*.md`, and `<task>/evidence.ndjson`. Online retrieval and explicitly shared local documents populate the framework-level source library at `tasks/_global_cache/`. Archived line citations are validated before they are appended.
 
 ## 7. Validate
@@ -182,9 +215,14 @@ Canonical provider artifacts are `<task>/cache/cache_index.jsonl`, `<task>/cache
 python3 validate.py project
 python3 validate.py research --task-root tasks/<run>/<task_id>
 python3 validate.py task --task-root tasks/<run>/<task_id>
+python3 validate.py audit --task-root tasks/<run>/<task_id>
 ```
 
-Use `research` for local and online runs without coding. Use `task` for `direct_api` or an agent route that enabled the optional API coder. The task, route, evidence, online-research worklog, and final-report contracts have JSON Schemas under `schemas/`.
+Use `research` for a research report and `task` for a structured deliverable, including direct API and optional API coder output. New Study and Inquiry tasks default to `validation_policy=format`. This checks the input contract and report format or the configured output schema. Codex-native tasks also verify launcher-captured results, cited source URLs, archived bytes and capture counts. Run `audit` to check full provenance on any route. A failed audit leaves the previous acceptance record intact.
+
+Set `validation_policy=strict` in a Study manifest row or explicit contract to require a provenance audit at acceptance. Set `validation_policy` in `framework.json` to change the default across newly generated tasks, including Inquiry. Existing contracts without the field keep legacy strict validation.
+
+Input identity pins execution settings, selected behavioral prompts and source bytes at launch and resume. New completion manifests seal the task contract, route, input identity and resulting deliverables. Audit evidence, worklogs and archives separately. Legacy identities and completion manifests retain their original hash scopes. Workspaces with older copied controls should continue with their pinned version when those controls differ.
 
 ## Batch outputs
 
@@ -212,6 +250,8 @@ Use `--retry-manifest` to choose where to write failed, timed-out, skipped, or a
 Inquiry tasks use the same per-task artifacts under `tasks/inquiries/<task_id>/`, plus `inquiry_progress.json` and `inquiry_result.json` instead of collection-level batch summaries.
 
 For unattended batches, the launcher provides progress heartbeats, per-stage timeouts, process-tree cleanup, Codex and Claude session references for `--resume`, token and error parsing, and zero-child-agent auditing. Authentication and quota failures stop admission by default. Active workers can finish and seal valid results. Queued workers, retries and optional API coding wait for admission. Use `--api-failure-mode pause` to retry quota failures after `--quota-pause-seconds`. Authentication failures still stop admission in that mode. The optional API coder makes one model request per row even when agent retries are enabled.
+
+`--max-parallel` limits research and direct API work in the current batch. `--max-coder-parallel` separately limits optional post-freeze coding and defaults to the value of `--max-parallel`. Research releases its slot before waiting for a coder slot. The launcher schedules a bounded number of rows at a time, so a large manifest does not create a coroutine for every row. Plans that use both stages can have both pools active at once.
 
 Codex workers disable discovery of account apps and plugins on new and resumed launches. Native search remains available. Set `CODEX_RESEARCH_APPS=1` before preparing or running a task that needs an approved app or plugin. The launcher checks this setting when resuming a task.
 

@@ -50,7 +50,7 @@ class CoreFixture(unittest.TestCase):
         shared = self.root / "shared/pages"
         pages.mkdir(parents=True, exist_ok=True)
         shared.mkdir(parents=True, exist_ok=True)
-        return rt.TaskPaths(task, ROOT, pages, task / "cache/cache_index.jsonl",
+        return rt.TaskPaths(task, self.root, pages, task / "cache/cache_index.jsonl",
                             task / "cache/research_log.ndjson", task / "evidence.ndjson",
                             shared, shared.parent / "index.jsonl")
 
@@ -130,6 +130,7 @@ class InputAndValidationTests(CoreFixture):
             validate.research_check(self.task)
 
     def test_evidence_schema_and_saved_bytes_are_checked(self):
+        self.contract["validation_policy"] = "strict"
         self.prepare()
         paths = self.paths()
         record = rt.store_cache(paths, "https://example.test/a", "Alpha had 42 observations.\n", "fixture")
@@ -141,7 +142,10 @@ class InputAndValidationTests(CoreFixture):
         paths.evidence_file.write_text(json.dumps(item) + "\n")
         with contextlib.redirect_stdout(io.StringIO()):
             validate.research_check(self.task)
-        (paths.task_root / record["markdown_path"]).write_text("Alpha had 99 observations.\n")
+        page = paths.task_root / record["markdown_path"]
+        self.assertTrue(rt.readonly(page))
+        page.chmod(0o644)
+        page.write_text("Alpha had 99 observations.\n")
         with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit):
             validate.research_check(self.task)
 
@@ -305,7 +309,10 @@ class ProcessTests(unittest.TestCase):
             self.assertTrue(timed_out)
             self.assertNotEqual(rc, 0)
             self.assertIn(b"PRESERVE_MARKER", output)
-            self.assertEqual(path.read_bytes(), output)
+            self.assertEqual(path.read_bytes(), b"PRESERVE_MARKER\n")
+            diagnostics = path.with_name(path.name + ".stderr").read_bytes()
+            self.assertIn(b"Launcher timeout", diagnostics)
+            self.assertEqual(batch.read_output_log(path), output)
 
 
 if __name__ == "__main__":

@@ -3,16 +3,17 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import re
 from pathlib import Path
 from typing import Any
 
+from tools.immutable_storage import contained, readonly
 from tools.instruction_contract import extract_codebook
 from tools.native_search_capture import bounded_native_receipt, normalize_native_url, verify_returned_search_results
-from tools.research_tools import validate_quotation
-from tools.task_integrity import prepare_identity
+from tools.pdf_ingest import PDF_BACKEND, TEXT_START_LINE, verify_original
+from tools.research_tools import validate_quotation, verify_capture_metadata
+from tools.task_integrity import INPUT_VERSION, LEGACY_INPUT_VERSION, prepare_identity, sha256, stable_contract, verify_completion
 from router import route_contract
 
 
@@ -23,6 +24,7 @@ CODEX_NATIVE_WORKFLOW = "prompts/workflows/online_agent_codex_native.md"
 class Validation:
     def __init__(self) -> None:
         self.errors: list[str] = []
+        self.schemas: dict[Path, Any] = {}
 
     def require(self, condition: bool, message: str) -> None:
         if not condition:
@@ -77,15 +79,24 @@ def validate_schema(instance: Any, schema_path: Path, check: Validation, label: 
     except ImportError:
         check.errors.append(f"jsonschema is required to validate {label}; install requirements.txt")
         return
-    schema = load_json(schema_path, check, label + " schema")
-    if not isinstance(schema, dict):
-        return
     try:
-        jsonschema.validate(instance, schema)
+        if schema_path not in check.schemas:
+            schema = load_json(schema_path, check, label + " schema")
+            if not isinstance(schema, dict):
+                check.errors.append(f"{label} schema must contain an object")
+                return
+            validator_type = jsonschema.validators.validator_for(schema)
+            validator_type.check_schema(schema)
+            check.schemas[schema_path] = validator_type(schema)
+        check.schemas[schema_path].validate(instance)
     except jsonschema.ValidationError as exc:
         check.errors.append(f"{label} schema validation failed: {exc.message}")
     except jsonschema.SchemaError as exc:
         check.errors.append(f"{label} has an invalid JSON Schema: {exc.message}")
+
+
+def strict_policy(contract: Any) -> bool:
+    return not isinstance(contract, dict) or contract.get("validation_policy") != "format"
 
 
 def resolve_contract_path(value: Any, framework_root: Path, task_root: Path) -> Path:
@@ -107,6 +118,7 @@ def project_check(root: Path) -> None:
         "framework.json",
         "router.py",
         "validate.py",
+        "tools/immutable_storage.py",
         "batch.py",
         "inquiry.py",
         "direct_api.py",
@@ -173,6 +185,8 @@ def project_check(root: Path) -> None:
                 "inquiry_codebook.json differs from the codebook embedded in inquiry_instruction.md",
             )
     if isinstance(config, dict):
+        check.require(config.get("validation_policy", "format") in ("format", "strict"),
+                      "framework validation_policy must be format or strict")
         instructions_path = root / str(config.get("instructions_path", ""))
         codebook_path = root / str(config.get("codebook_path", ""))
         check.require(instructions_path.is_file(), "framework instructions_path does not name a file")
@@ -266,29 +280,56 @@ def evidence_check(task_root: Path, check: Validation) -> tuple[list[dict[str, A
     index_rows = load_ndjson(task_root / "cache" / "cache_index.jsonl", check, "cache index")
     indexed: dict[str, dict[str, Any]] = {}
     indexed_pages: set[str] = set()
+    page_lines: dict[Path, list[str]] = {}
+    verified_pdfs: set[tuple[str, str]] = set()
     for position, row in enumerate(index_rows, 1):
         key = str(row.get("cache_key", "")).strip()
         relative = str(row.get("markdown_path", "")).replace("\\", "/")
+        if row.get("backend") == PDF_BACKEND:
+            pdf = row.get("pdf")
+            if not isinstance(pdf, dict):
+                check.errors.append(f"PDF cache row {position} lacks original and page provenance")
+            else:
+                original = (str(pdf.get("original_path", "")), str(pdf.get("sha256", "")))
+                physical_page, page_count = pdf.get("physical_page"), pdf.get("page_count")
+                check.require(type(physical_page) is int and type(page_count) is int
+                              and 1 <= physical_page <= page_count,
+                              f"PDF cache row {position} has an invalid physical page locator")
+                check.require(pdf.get("text_method") in {"text", "ocr"}
+                              and pdf.get("text_start_line") == TEXT_START_LINE,
+                              f"PDF cache row {position} has invalid extraction provenance")
+                if original not in verified_pdfs:
+                    try:
+                        verify_original(task_root, pdf)
+                        verified_pdfs.add(original)
+                    except (OSError, ValueError) as exc:
+                        check.errors.append(f"PDF cache row {position}: {exc}")
         check.require(bool(key), f"Cache index row {position} has no cache_key")
         check.require(bool(relative), f"Cache index row {position} has no markdown_path")
         if key:
             if key in indexed:
                 previous = indexed[key]
-                for field in ("page_sha256", "markdown_path", "canonical_url", "backend", "content_kind"):
+                for field in ("page_sha256", "markdown_path", "canonical_url", "backend", "content_kind", "storage_version", "capture_id"):
                     check.require(previous.get(field) == row.get(field), f"Conflicting cache identity for {key}: {field}")
             indexed[key] = row
         if relative:
-            page = (task_root / relative).resolve()
+            page = task_root / relative
             try:
-                page.relative_to(task_root.resolve())
+                contained(task_root, page)
             except ValueError:
                 check.errors.append(f"Cache index row {position} escapes the task workspace: {relative}")
             else:
                 check.require(page.is_file(), f"Cache index row {position} refers to missing page: {relative}")
                 if page.is_file():
-                    expected = row.get("page_sha256")
-                    check.require(bool(expected) and hashlib.sha256(page.read_bytes()).hexdigest() == expected,
-                                  f"Cache index row {position} has missing or mismatched page_sha256")
+                    try:
+                        expected = verify_capture_metadata(row)
+                        if row.get("storage_version") == 2:
+                            check.require(not page.is_symlink() and readonly(page),
+                                          f"Immutable capture {key} must be a read-only file")
+                        check.require(sha256(page) == expected,
+                                      f"Cache index row {position} has mismatched page_sha256")
+                    except (OSError, ValueError) as exc:
+                        check.errors.append(f"Cache index row {position}: {exc}")
                 indexed_pages.add(relative)
 
     actual_pages = sorted(
@@ -310,12 +351,28 @@ def evidence_check(task_root: Path, check: Validation) -> tuple[list[dict[str, A
             f"Evidence row {position} has invalid end_line",
         )
         entry = indexed.get(key, {})
+        if entry.get("backend") == PDF_BACKEND:
+            pdf = entry.get("pdf")
+            check.require(isinstance(pdf, dict) and row.get("pdf") == pdf,
+                          f"Evidence row {position} PDF provenance differs from cache index")
+            check.require(type(start) is int and start >= TEXT_START_LINE,
+                          f"Evidence row {position} must cite extracted PDF text below the header")
         relative = str(entry.get("markdown_path", f"cache/pages/{key}.md"))
-        page = (task_root / relative).resolve()
-        if not page.is_relative_to(task_root.resolve()):
+        page = task_root / relative
+        try:
+            contained(task_root, page)
+        except ValueError:
             continue
         if page.is_file() and isinstance(end, int) and isinstance(start, int):
-            lines = page.read_text(encoding="utf-8-sig", errors="replace").splitlines()
+            try:
+                if page not in page_lines:
+                    if len(page_lines) >= 8:
+                        page_lines.pop(next(iter(page_lines)))
+                    page_lines[page] = page.read_text(encoding="utf-8-sig", errors="replace").splitlines()
+                lines = page_lines[page]
+            except OSError as exc:
+                check.errors.append(f"Cannot read evidence page {relative}: {exc}")
+                continue
             line_count = len(lines)
             check.require(end <= line_count, f"Evidence row {position} ends at {end}, but {relative} has {line_count} lines")
             excerpt = "\n".join(lines[start - 1:end])
@@ -332,210 +389,196 @@ def evidence_check(task_root: Path, check: Validation) -> tuple[list[dict[str, A
     return evidence, actual_pages
 
 
-def validate_research_report(task_root: Path, check: Validation) -> None:
+def validate_research_report(task_root: Path, check: Validation, *, legacy: bool = False) -> str:
     report_path = task_root / "research_report.md"
     try:
         report = report_path.read_text(encoding="utf-8-sig")
     except Exception as exc:  # noqa: BLE001
         check.errors.append(f"Invalid research_report.md: {exc}")
-        return
-    for heading in (
-        "# Research Report",
-        "## Summary",
-        "## Evidence",
-        "## Conflicts and Uncertainty",
-        "## Open Gaps",
-    ):
-        check.require(heading in report, f"research_report.md missing heading: {heading}")
-    check.require(len(report.strip()) >= 120, "research_report.md is too short to be a useful frozen handoff")
+        return ""
+    check.require(bool(report.strip()), "research_report.md is empty")
+    if legacy:
+        for heading in ("# Research Report", "## Summary", "## Evidence", "## Conflicts and Uncertainty", "## Open Gaps"):
+            check.require(heading in report, f"research_report.md missing heading: {heading}")
+        check.require(len(report.strip()) >= 120, "research_report.md is too short to be a useful frozen handoff")
+    return report
 
 
-def validate_online_research(
-    task_root: Path,
-    contract: dict[str, Any],
-    evidence: list[dict[str, Any]],
-    pages: list[str],
-    check: Validation,
-) -> None:
-    plan_path = task_root / "plan.md"
-    try:
-        plan = plan_path.read_text(encoding="utf-8")
-    except Exception as exc:  # noqa: BLE001
-        check.errors.append(f"Invalid plan.md: {exc}")
-        plan = ""
-    for heading in ("# Research Plan:", "## Objective", "## Steps", "## Todo", "## Expected Gaps"):
-        check.require(heading in plan, f"plan.md missing heading: {heading}")
-
-    worklog = load_json(task_root / "searcher_worklog.json", check, "online research worklog")
-    if not isinstance(worklog, dict):
-        return
-    framework_root = Path(__file__).resolve().parent
-    validate_schema(worklog, framework_root / "schemas/searcher_worklog.schema.json", check, "Searcher worklog")
-    check.require(worklog.get("contract_version") == ONLINE_WORKLOG_VERSION, "Online research worklog version mismatch")
-    check.require(worklog.get("status") == "complete", "Online research worklog is not complete")
-    check.require(worklog.get("task_id") == contract.get("task_id"), "Searcher worklog task_id differs from contract")
-    decision = load_json(task_root / "route_decision.json", check, "route decision for online validation")
-    native_capture = isinstance(decision, dict) and decision.get("workflow_prompt") == CODEX_NATIVE_WORKFLOW
-    expected_capture_mode = "codex_native" if native_capture else "provider"
-    declared_capture_mode = str(worklog.get("search_capture_mode") or "provider")
-    check.require(
-        declared_capture_mode == expected_capture_mode,
-        f"search_capture_mode must be {expected_capture_mode} for the selected workflow",
+def validate_native_research(
+    task_root: Path, pages: list[str], report: str, check: Validation,
+) -> tuple[int, int]:
+    """Validate launcher-owned native evidence even under format acceptance."""
+    native_searches = load_ndjson(
+        task_root / "cache" / "native_searches.ndjson",
+        check,
+        "native search metadata",
+        native_task_root=task_root,
     )
+    native_sources = load_ndjson(
+        task_root / "cache" / "native_sources.ndjson",
+        check,
+        "native source metadata",
+        native_task_root=task_root,
+    )
+    try:
+        verify_returned_search_results(task_root, native_searches)
+    except (OSError, ValueError, RecursionError) as exc:
+        check.errors.append(str(exc))
+    searches = sum(row.get("action") == "search" for row in native_searches)
+    check.require(bool(native_sources), "Codex-native research must expose at least one source URL")
+    seen_urls: set[str] = set()
+    for position, row in enumerate(native_sources, 1):
+        url = str(row.get("url", "")).strip()
+        normalized_url = normalize_native_url(url)
+        check.require(
+            bool(normalized_url),
+            f"Native source row {position} has an invalid URL",
+        )
+        check.require(
+            normalized_url not in seen_urls,
+            f"Native source URL is duplicated: {url}",
+        )
+        if normalized_url:
+            seen_urls.add(normalized_url)
+        snapshot = row.get("snapshot")
+        if "snapshot" in row:
+            status = snapshot.get("status") if isinstance(snapshot, dict) else None
+            check.require(
+                isinstance(status, str) and status in {"not_requested", "success", "error"},
+                f"Native source row {position} has an invalid snapshot receipt",
+            )
+        if isinstance(snapshot, dict) and snapshot.get("status") == "success":
+            relative = str(snapshot.get("markdown_path", "")).replace("\\", "/")
+            check.require(bool(relative), f"Native source row {position} snapshot has no markdown_path")
+            if relative:
+                page = task_root / relative
+                try:
+                    contained(task_root, page)
+                except ValueError:
+                    check.errors.append(f"Native source row {position} snapshot escapes the task workspace")
+                else:
+                    check.require(page.is_file() and relative in pages,
+                                  f"Native source row {position} snapshot is missing or unindexed: {relative}")
+    report_urls = {
+        url for match in re.findall(r"https?://[^\s<>\]\[\"']+", report)
+        if (url := normalize_native_url(match))
+    }
+    check.require(report_urls <= seen_urls, "Every URL in research_report.md must appear in native_sources.ndjson")
+    return searches, len(native_sources)
 
-    todos = worklog.get("todo", [])
-    todo_ids: list[str] = []
-    blocked = 0
-    if isinstance(todos, list):
-        for position, item in enumerate(todos, 1):
-            if not isinstance(item, dict):
-                continue
-            todo_id = item.get("id")
-            if isinstance(todo_id, str):
-                todo_ids.append(todo_id)
-            check.require(bool(re.fullmatch(r"T\d{2,}", str(todo_id or ""))), f"Todo {position} has invalid id")
-            status = item.get("status")
-            check.require(status in {"complete", "blocked", "not_applicable"}, f"Todo {position} is not terminal")
-            if status == "blocked":
-                blocked += 1
-                check.require(item.get("attempts") == 3, f"Blocked todo {todo_id} must record three attempts")
+
+def audit_online_worklog(
+    task_root: Path, worklog: dict[str, Any], check: Validation, *, legacy: bool,
+) -> int:
+    framework_root = Path(__file__).resolve().parent
+    before = len(check.errors)
+    validate_schema(worklog, framework_root / "schemas/searcher_worklog.schema.json", check, "Searcher worklog")
+    if len(check.errors) != before:
+        return 0
+    if legacy:
+        try:
+            plan = (task_root / "plan.md").read_text(encoding="utf-8")
+        except (OSError, UnicodeError) as exc:
+            check.errors.append(f"Invalid plan.md: {exc}")
+        else:
+            for heading in ("# Research Plan:", "## Objective", "## Steps", "## Todo", "## Expected Gaps"):
+                check.require(heading in plan, f"plan.md missing heading: {heading}")
+    check.require(worklog["contract_version"] == ONLINE_WORKLOG_VERSION, "Online research worklog version mismatch")
+    check.require(worklog["status"] == "complete", "Online research worklog is not complete")
+    todo_ids = [todo["id"] for todo in worklog["todo"]]
     check.require(len(todo_ids) == len(set(todo_ids)), "Online-research todo IDs are not unique")
-    if blocked:
-        check.require(bool(worklog.get("open_gaps")), "Blocked todos exist but open_gaps is empty")
+    for todo in worklog["todo"]:
+        status = todo["status"]
+        todo_id = todo["id"]
+        check.require(status in {"complete", "blocked", "not_applicable"}, f"Todo {todo_id} is not terminal")
+        if status == "blocked":
+            check.require(bool(worklog["open_gaps"]), "Blocked todos exist but open_gaps is empty")
+            if legacy:
+                check.require(todo["attempts"] == 3, f"Blocked todo {todo_id} must record three attempts")
 
-    iterations = worklog.get("search_iterations", [])
-    if isinstance(iterations, list):
-        numbers = [item.get("iteration") for item in iterations if isinstance(item, dict)]
-        check.require(numbers == list(range(1, len(iterations) + 1)), "Search iteration numbers are not exact and consecutive")
-        for position, item in enumerate(iterations, 1):
-            if not isinstance(item, dict):
-                continue
-            targeted = item.get("todo_ids")
-            check.require(isinstance(targeted, list) and set(targeted) <= set(todo_ids), f"Search iteration {position} has invalid todo_ids")
+    iterations = worklog["search_iterations"]
+    numbers = [item["iteration"] for item in iterations]
+    if legacy:
+        check.require(bool(numbers) and numbers == list(range(1, len(iterations) + 1)),
+                      "Search iteration numbers are not exact and consecutive")
+    else:
+        check.require(len(numbers) == len(set(numbers)), "Search iteration IDs are not unique")
+    for item in iterations:
+        check.require(set(item["todo_ids"]) <= set(todo_ids), f"Search iteration {item['iteration']} has invalid todo_ids")
 
     log_rows = load_ndjson(task_root / "cache" / "research_log.ndjson", check, "research log")
     for row in log_rows:
         if "capture_path" in row:
-            capture = (task_root / str(row["capture_path"])).resolve()
-            safe = capture.is_relative_to(task_root.resolve())
-            check.require(safe and capture.is_file(), "Recorded search capture is missing or escapes the task")
-            if safe and capture.is_file():
-                check.require(hashlib.sha256(capture.read_bytes()).hexdigest() == row.get("capture_sha256"),
-                              "Recorded search capture hash differs")
+            capture = task_root / str(row["capture_path"])
+            try:
+                contained(task_root, capture)
+                check.require(sha256(capture) == row.get("capture_sha256"), "Recorded search capture hash differs")
+            except (OSError, ValueError) as exc:
+                check.errors.append(f"Recorded search capture is missing, unreadable, or escapes the task: {exc}")
+    return sum(row.get("action") == "search" for row in log_rows)
+
+
+def validate_online_research(
+    task_root: Path, contract: dict[str, Any], evidence: list[dict[str, Any]],
+    pages: list[str], check: Validation, *, native_capture: bool, report: str, strict: bool,
+) -> None:
+    worklog = load_json(task_root / "searcher_worklog.json", check, "online research worklog")
+    if not isinstance(worklog, dict):
+        check.errors.append("Online research worklog must contain an object")
+        return
+    check.require(worklog.get("task_id") == contract.get("task_id"), "Searcher worklog task_id differs from contract")
+    expected_capture_mode = "codex_native" if native_capture else "provider"
+    check.require((worklog.get("search_capture_mode") or "provider") == expected_capture_mode,
+                  f"search_capture_mode must be {expected_capture_mode} for the selected workflow")
+
+    legacy = "validation_policy" not in contract
+    provider_searches = audit_online_worklog(task_root, worklog, check, legacy=legacy) if strict else 0
     if native_capture:
-        native_searches = load_ndjson(
-            task_root / "cache" / "native_searches.ndjson",
-            check,
-            "native search metadata",
-            native_task_root=task_root,
-        )
-        native_sources = load_ndjson(
-            task_root / "cache" / "native_sources.ndjson",
-            check,
-            "native source metadata",
-            native_task_root=task_root,
-        )
-        try:
-            verify_returned_search_results(task_root, native_searches)
-        except (OSError, ValueError, RecursionError) as exc:
-            check.errors.append(str(exc))
-        searches = sum(row.get("action") == "search" for row in native_searches)
-        check.require(bool(native_sources), "Codex-native research must expose at least one source URL")
-        seen_urls: set[str] = set()
-        for position, row in enumerate(native_sources, 1):
-            url = str(row.get("url", "")).strip()
-            normalized_url = normalize_native_url(url)
-            check.require(
-                bool(normalized_url),
-                f"Native source row {position} has an invalid URL",
-            )
-            check.require(
-                normalized_url not in seen_urls,
-                f"Native source URL is duplicated: {url}",
-            )
-            if normalized_url:
-                seen_urls.add(normalized_url)
-            snapshot = row.get("snapshot")
-            if "snapshot" in row:
-                status = snapshot.get("status") if isinstance(snapshot, dict) else None
-                check.require(
-                    isinstance(status, str) and status in {"not_requested", "success", "error"},
-                    f"Native source row {position} has an invalid snapshot receipt",
-                )
-            if isinstance(snapshot, dict) and snapshot.get("status") == "success":
-                relative = str(snapshot.get("markdown_path", "")).replace("\\", "/")
-                check.require(bool(relative), f"Native source row {position} snapshot has no markdown_path")
-                if relative:
-                    page = (task_root / relative).resolve()
-                    try:
-                        page.relative_to(task_root.resolve())
-                    except ValueError:
-                        check.errors.append(f"Native source row {position} snapshot escapes the task workspace")
-                    else:
-                        check.require(page.is_file(), f"Native source row {position} snapshot is missing: {relative}")
-        report_text = (task_root / "research_report.md").read_text(
-            encoding="utf-8-sig", errors="replace"
-        ) if (task_root / "research_report.md").is_file() else ""
-        report_urls = {
-            normalize_native_url(match)
-            for match in re.findall(r"https?://[^\s<>\]\[\"']+", report_text)
-            if normalize_native_url(match)
-        }
-        check.require(
-            report_urls <= seen_urls,
-            "Every URL in research_report.md must appear in native_sources.ndjson",
-        )
-        check.require(
-            worklog.get("native_source_count") == len(native_sources),
-            "Worklog native_source_count differs from native_sources.ndjson",
-        )
+        searches, source_count = validate_native_research(task_root, pages, report, check)
+        check.require(type(worklog.get("native_source_count")) is int and worklog["native_source_count"] == source_count,
+                      "Worklog native_source_count differs from native_sources.ndjson")
     else:
-        searches = sum(row.get("action") == "search" for row in log_rows)
-    declared = worklog.get("search_call_count")
+        searches = provider_searches
     maximum = int(contract.get("budgets", {}).get("max_search_calls", 40))
     check.require(maximum >= 1, "Online max_search_calls must be at least 1")
     count_source = "native_searches.ndjson" if native_capture else "research_log.ndjson"
-    check.require(
-        declared == searches,
-        f"Worklog search_call_count differs from {count_source}",
-    )
-    check.require(1 <= searches <= maximum, f"Search call count must be within 1..{maximum}")
+    check.require(type(worklog.get("search_call_count")) is int and worklog["search_call_count"] == searches,
+                  f"Worklog search_call_count differs from {count_source}")
+    minimum = 1 if native_capture or legacy else 0
+    check.require(minimum <= searches <= maximum, f"Search call count must be within {minimum}..{maximum}")
     check.require(worklog.get("frozen_pages") == pages, "frozen_pages must exactly match cached pages in sorted order")
-    check.require(worklog.get("frozen_page_count") == len(pages), "frozen_page_count is inaccurate")
-    check.require(worklog.get("evidence_count") == len(evidence), "Worklog evidence_count is inaccurate")
+    check.require(type(worklog.get("frozen_page_count")) is int and worklog["frozen_page_count"] == len(pages),
+                  "frozen_page_count is inaccurate")
+    check.require(type(worklog.get("evidence_count")) is int and worklog["evidence_count"] == len(evidence),
+                  "Worklog evidence_count is inaccurate")
 
 
-def research_check(task_root: Path) -> None:
+def research_check(task_root: Path, *, audit: bool = False, historical_replay: bool = False) -> None:
     check = Validation()
     contract = load_json(task_root / "task_contract.json", check, "task contract")
     decision = load_json(task_root / "route_decision.json", check, "route decision")
-    contract_check(task_root, contract, decision, check)
+    if historical_replay:
+        try:
+            verify_completion(task_root)
+        except (OSError, ValueError) as exc:
+            check.errors.append(f"Cannot verify historical completion: {exc}")
+    contract_check(task_root, contract, decision, check, audit=audit, historical_replay=historical_replay)
     if check.errors:
         check.finish("research input contract")
-    evidence, pages = evidence_check(task_root, check)
-    report_path = task_root / "research_report.md"
-    try:
-        report_text = report_path.read_text(encoding="utf-8-sig")
-    except Exception as exc:  # noqa: BLE001
-        check.errors.append(f"Invalid research_report.md: {exc}")
-        report_text = ""
-    for heading in (
-        "# Research Report",
-        "## Summary",
-        "## Evidence",
-        "## Conflicts and Uncertainty",
-        "## Open Gaps",
-    ):
-        check.require(heading in report_text, f"research_report.md missing heading: {heading}")
-    if isinstance(contract, dict) and isinstance(decision, dict):
-        check.require(decision.get("selected_route") in {"local_agent", "online_agent"}, "research validation is only for agent routes")
-        validate_research_report(task_root, check)
-        if decision.get("selected_route") == "online_agent":
-            validate_online_research(task_root, contract, evidence, pages, check)
-    check.finish("research contract and archived bytes pass engineering checks; review remains unreviewed")
+    route = decision["selected_route"]
+    native_capture = decision.get("workflow_prompt") == CODEX_NATIVE_WORKFLOW
+    strict = audit or historical_replay or strict_policy(contract)
+    check.require(route in {"local_agent", "online_agent"}, "research validation is only for agent routes")
+    report = validate_research_report(task_root, check, legacy="validation_policy" not in contract)
+    if strict or native_capture:
+        evidence, pages = evidence_check(task_root, check)
+        if route == "online_agent":
+            validate_online_research(task_root, contract, evidence, pages, check,
+                                     native_capture=native_capture, report=report, strict=strict)
+    check.finish(acceptance_message("research report format accepted", strict=strict, native_capture=native_capture))
 
 
-def task_check(task_root: Path) -> None:
+def task_check(task_root: Path, *, audit: bool = False) -> None:
     check = Validation()
     framework_root = Path(__file__).resolve().parent
     contract = load_json(task_root / "task_contract.json", check, "task contract")
@@ -544,12 +587,15 @@ def task_check(task_root: Path) -> None:
     check.require(isinstance(contract, dict), "task_contract.json must contain an object")
     check.require(isinstance(decision, dict), "route_decision.json must contain an object")
     check.require(isinstance(report, dict), "output/final_report.json must contain an object")
-    evidence, pages = evidence_check(task_root, check)
     if not (isinstance(contract, dict) and isinstance(decision, dict) and isinstance(report, dict)):
         check.finish("completed task is internally consistent")
         return
 
-    codebook = contract_check(task_root, contract, decision, check)
+    codebook = contract_check(task_root, contract, decision, check, audit=audit)
+    if check.errors:
+        check.finish("structured input contract")
+    strict = audit or strict_policy(contract)
+    native_capture = decision.get("workflow_prompt") == CODEX_NATIVE_WORKFLOW
     validate_schema(report, framework_root / "schemas/final_report.schema.json", check, "Final report")
 
     check.require(report.get("task_id") == contract.get("task_id"), "Final report task_id differs from contract")
@@ -557,9 +603,10 @@ def task_check(task_root: Path) -> None:
     check.require(report.get("evidence_file") == "evidence.ndjson", "Final report evidence_file must be evidence.ndjson")
     check.require(isinstance(report.get("final_output"), dict), "final_output must be an object")
     check.require(isinstance(report.get("open_gaps"), list), "open_gaps must be an array")
+    research_report = ""
     if decision.get("selected_route") in {"local_agent", "online_agent"}:
         check.require(decision.get("coder_mode") == "api" or decision.get("deliverable") == "structured", "Agent-route structured reports require an explicit structured deliverable or API coder")
-        validate_research_report(task_root, check)
+        research_report = validate_research_report(task_root, check, legacy="validation_policy" not in contract)
 
     output_schema_path = resolve_contract_path(contract.get("output_schema_path"), framework_root, task_root)
     if output_schema_path.is_file():
@@ -573,31 +620,54 @@ def task_check(task_root: Path) -> None:
         actual_keys = set(report["final_output"])
         check.require(actual_keys == expected_keys, "final_output top-level keys must exactly match the codebook")
 
-    if decision.get("selected_route") == "online_agent":
-        validate_online_research(task_root, contract, evidence, pages, check)
-    check.finish("completed task is internally consistent")
+    if strict or native_capture:
+        evidence, pages = evidence_check(task_root, check)
+        if decision.get("selected_route") == "online_agent":
+            validate_online_research(task_root, contract, evidence, pages, check,
+                                     native_capture=native_capture, report=research_report, strict=strict)
+    check.finish(acceptance_message("output schema accepted", strict=strict, native_capture=native_capture))
+
+
+def acceptance_message(message: str, *, strict: bool, native_capture: bool) -> str:
+    if strict:
+        return f"{message}; provenance audit passed; review remains unreviewed"
+    if native_capture:
+        return f"{message}; native evidence integrity passed; full provenance not audited"
+    return f"{message}; provenance not audited"
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     subparsers = parser.add_subparsers(dest="command", required=True)
     subparsers.add_parser("project")
-    for name in ("research", "task"):
+    for name in ("research", "task", "audit"):
         command = subparsers.add_parser(name)
         command.add_argument("--task-root", required=True)
     args = parser.parse_args()
     if args.command == "project":
         project_check(Path.cwd().resolve())
-    elif args.command == "research":
-        research_check(Path(args.task_root).expanduser().resolve())
+        return
+    task_root = Path(args.task_root).expanduser().resolve()
+    if args.command == "research":
+        research_check(task_root)
+    elif args.command == "task":
+        task_check(task_root)
     else:
-        task_check(Path(args.task_root).expanduser().resolve())
+        check = Validation()
+        decision = load_json(task_root / "route_decision.json", check, "route decision")
+        if not isinstance(decision, dict):
+            check.errors.append("Route decision must contain an object")
+            check.finish("provenance audit")
+        if decision.get("deliverable") == "structured" or decision.get("selected_route") == "direct_api" or decision.get("coder_mode") == "api":
+            task_check(task_root, audit=True)
+        else:
+            research_check(task_root, audit=True)
 
 
-
-
-
-def contract_check(task_root: Path, contract: Any, decision: Any, check: Validation) -> dict[str, Any] | None:
+def contract_check(
+    task_root: Path, contract: Any, decision: Any, check: Validation, *,
+    audit: bool = False, historical_replay: bool = False,
+) -> dict[str, Any] | None:
     """Apply the same input contract checks to every terminal deliverable."""
     root = Path(__file__).resolve().parent
     if not isinstance(contract, dict) or not isinstance(decision, dict):
@@ -634,10 +704,24 @@ def contract_check(task_root: Path, contract: Any, decision: Any, check: Validat
     if identity_path.exists():
         try:
             recorded = json.loads(identity_path.read_text(encoding="utf-8"))
-            _, actual = prepare_identity(contract, decision, root, task_root, recorded.get("execution"))
-            check.require(recorded == actual, "Consumed sources, controls, or task contract differ from input_identity.json")
+            version = recorded.get("version")
+            if version not in (LEGACY_INPUT_VERSION, INPUT_VERSION):
+                raise ValueError(f"Unknown input identity version: {version!r}")
+            if not historical_replay and (audit or version == LEGACY_INPUT_VERSION or strict_policy(contract)):
+                _, actual = prepare_identity(contract, decision, root, task_root, recorded.get("execution"), version=version)
+                check.require(recorded == actual, "Consumed sources, controls, or task contract differ from input_identity.json")
+            else:
+                # Live source collections are checked at launch and resume. Historical
+                # replay reads the sealed contract and audited archived evidence.
+                check.require(stable_contract(contract) == recorded.get("contract"), "Task contract changed since launch")
+                check.require(decision == recorded.get("route"), "Route decision changed since launch")
+                for field, path in paths.items():
+                    saved = recorded.get("inputs", {}).get(field, {})
+                    check.require(sha256(path) == saved.get("sha256"), f"Authoritative input changed: {field}")
         except (OSError, ValueError, TypeError, AttributeError) as exc:
             check.errors.append(f"Cannot verify input identity: {exc}")
+    elif historical_replay:
+        check.errors.append("Historical replay requires the original input identity")
     return codebook if isinstance(codebook, dict) else None
 
 

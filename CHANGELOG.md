@@ -2,7 +2,15 @@
 
 All notable changes are documented here. This project follows semantic versioning after the initial preview.
 
-## [Unreleased]
+## [0.4.0] - 2026-12-03
+
+- Codex search evidence retains the exact returned passage and its event locator even when the source page cannot be retrieved. The optional extractor receives one evidence list with distinct representations for source pages and search excerpts.
+- Immutable source bodies support verified sharing and copying. Versioned transcript indexes reference complete attempt logs. Existing workspaces retain their pinned launchers and historical artifacts.
+- Research and optional extraction have independent capacity limits. Authentication stops new model work while active workers finish. Resume checks the previous worker result before coding. The launcher disables account app and plugin discovery by default.
+- New-format task acceptance and evidence auditing can be run separately. Strict policy and compatibility checks remain available.
+- Added optional physical-page PDF extraction and explicitly scoped historical search replay. Original source identity, passage provenance and unavailable-page status remain visible through coding.
+
+Earlier changes included since the 0.1.0 preview
 
 - Reconciled reusable local builder improvements: input/control identities, verified resume, portable task IDs, controller locking and completion byte seals.
 - Added immutable evidence revisions, exact quotation/representation checks, external capture imports and API-coder preflight validation.

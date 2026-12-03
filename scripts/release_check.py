@@ -72,7 +72,7 @@ def check_release_metadata() -> None:
     citation = (ROOT / "CITATION.cff").read_text(encoding="utf-8")
     for marker in (
         "cff-version: 1.2.0",
-        "version: 0.1.0",
+        "version: 0.4.0",
         "type: software",
         'given-names: "Yifei"',
         'doi: "10.48550/arXiv.2603.18010"',
@@ -233,6 +233,11 @@ def validate_release_archive() -> None:
             "s2-searcher/assets/workspace-template/inquiry.py",
             "s2-searcher/assets/workspace-template/inputs/inquiry_instruction.md",
             "s2-searcher/assets/workspace-template/tools/provider_smoke_check.py",
+            "s2-searcher/assets/workspace-template/tools/historical_replay.py",
+            "s2-searcher/assets/workspace-template/tools/immutable_storage.py",
+            "s2-searcher/assets/workspace-template/tools/native_search_capture.py",
+            "s2-searcher/assets/workspace-template/tools/pdf_ingest.py",
+            "s2-searcher/assets/workspace-template/requirements-pdf.txt",
             "s2-searcher/assets/workspace-template/prompts/workflows/online_agent_codex_native.md",
         ):
             if required not in names:

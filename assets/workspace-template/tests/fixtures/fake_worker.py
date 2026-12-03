@@ -16,9 +16,17 @@ counter.write_text(str(calls))
 if mode != "no-session":
     identity = "different-session" if mode == "changed-session" and calls > 1 else "fixture-session"
     print(json.dumps({"type": "thread.started", "thread_id": identity}), flush=True)
-if mode in {"admission-auth", "admission-healthy"}:
-    ready = task.parent / ("healthy/fixture_calls.json" if mode == "admission-auth" else "admission-stopped")
-    deadline = time.monotonic() + 5
+ready_path = {
+    "admission-auth": "healthy/fixture_calls.json",
+    "admission-healthy": "admission-stopped",
+    "coder-wait": "second/fixture_calls.json",
+    "research-wait": "first/coder-active",
+}.get(mode)
+if ready_path:
+    if mode == "coder-wait":
+        (task / "coder-active").touch()
+    ready = task.parent / ready_path
+    deadline = time.monotonic() + 10
     while not ready.exists():
         if time.monotonic() >= deadline:
             raise TimeoutError(f"Synthetic worker did not receive {ready.name}")
@@ -63,7 +71,9 @@ else:
         "## Evidence\nThe fixture reports 42 observations, with source provenance: " + ingested["cache_key"] +
         "\n## Conflicts and Uncertainty\nNo scientific judgment is made.\n## Open Gaps\nNone within this synthetic scope.\n"
     )
-if decision.get("deliverable") == "structured" and (decision.get("coder_mode") == "none" or mode == "coder"):
+if decision.get("deliverable") == "structured" and (
+    decision.get("coder_mode") == "none" or mode in {"coder", "coder-wait"}
+):
     codebook = json.loads(Path(contract["codebook_path"]).read_text())
     report = {"task_id": contract["task_id"], "status": "complete", "summary": "Synthetic extraction",
               "execution_route": decision["selected_route"], "final_output": {key: None for key in codebook},

@@ -343,6 +343,18 @@ class BudgetTests(unittest.TestCase):
 
 
 class ProcessControlTests(unittest.TestCase):
+    def test_research_effort_overrides_config_on_fresh_and_resumed_codex(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary, mock.patch.dict(
+            batch.os.environ, {"CODEX_EXE": "fake-codex"}
+        ):
+            task = Path(temporary)
+            default = batch.codex_command("", task)
+            self.assertFalse(any(arg.startswith("model_reasoning_effort=") for arg in default))
+            for session in ("", "fixture-session"):
+                command = batch.codex_command("", task, session, native_search=True, research_effort="xhigh")
+                self.assertIn("--search", command)
+                self.assertLess(command.index('model_reasoning_effort="xhigh"'), command.index("exec"))
+
     def test_codex_discovery_is_disabled_unless_explicitly_enabled(self) -> None:
         overrides = {"features.apps=false", "features.plugins=false", "features.remote_plugin=false"}
         with tempfile.TemporaryDirectory() as temporary:
