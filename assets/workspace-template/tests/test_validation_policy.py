@@ -10,6 +10,7 @@ from unittest import mock
 from test_core_regressions import CoreFixture, ROOT
 from test_native_search_returns import search_event
 
+import api_coder
 import batch
 import validate
 from router import route_contract
@@ -100,6 +101,100 @@ class ValidationPolicyTests(CoreFixture):
             with self.subTest(attempts=value):
                 todo["attempts"] = value
                 self.assertTrue(errors())
+
+    def prepare_native_route(self):
+        self.contract["routing"]["requested_route"] = "online_agent"
+        self.contract["budgets"]["max_search_calls"] = 1
+        self.decision = route_contract(self.contract, self.framework)
+        batch.apply_runtime_search_mode(self.decision, "codex", "native")
+        self.prepare()
+
+    def capture_native(self, events, report, gaps):
+        worklog = {
+            "contract_version": validate.ONLINE_WORKLOG_VERSION, "status": "complete",
+            "task_id": self.contract["task_id"], "subject": "Fixture", "objective": "Verify",
+            "todo": [{"id": "T01", "category": "source", "objective": "Inspect", "status": "complete",
+                      "attempts": 1, "notes": "", "evidence_refs": []}],
+            "completed_at": "2026-12-03", "open_gaps": gaps, "search_iterations": [],
+        }
+        (self.task / "research_report.md").write_text(report)
+        (self.task / "searcher_worklog.json").write_text(json.dumps(worklog))
+        log = self.task / "session.attempt-1.log"
+        log.write_bytes(events)
+        asyncio.run(batch.finalize_codex_native_archive(
+            self.task, [log], "metadata", "fixture", 1,
+            batch.NativeSnapshotCoordinator(), batch.ProcessRegistry(),
+        ))
+        return log
+
+    def test_native_empty_result_needs_explicit_results_gap_and_intact_event(self):
+        self.prepare_native_route()
+        report = "The appointment remains unresolved."
+        gaps = ["No source returned for the appointment."]
+        event = search_event("s", results=[])
+        log = self.capture_native(event, report, gaps)
+        validate.research_check(self.task)
+        validate.research_check(self.task, audit=True)
+        self.assertEqual(json.loads((self.task / "searcher_worklog.json").read_text())["native_source_count"], 0)
+        self.assertEqual(api_coder.native_search_excerpts(self.task), [])
+        log.write_bytes(search_event("s"))
+        with self.assertRaises(SystemExit):
+            validate.research_check(self.task)
+
+        for label, events, reason in (
+            ("unobserved results", search_event("s"), gaps),
+            ("errored tool", search_event("s", results=[], status="failed"), gaps),
+            ("unrecognized result", search_event("s", results=[{}]), gaps),
+            ("absent search", b"", gaps),
+            ("blank gap", event, [" "]),
+            ("wrong gap shape", event, "Unresolved"),
+            ("over budget", event + search_event("s2", results=[]), gaps),
+        ):
+            with self.subTest(label=label):
+                self.capture_native(events, report, reason)
+                with self.assertRaises(SystemExit):
+                    validate.research_check(self.task)
+
+    def test_native_direct_open_matches_each_citation_to_the_raw_target(self):
+        self.prepare_native_route()
+        url = "https://example.test/record"
+        other = "https://example.test/other"
+        event = search_event("o", action={"type": "open_page", "url": url}, text=other)
+        log = self.capture_native(event, f"See [register]({url}).", [])
+        validate.research_check(self.task)
+        validate.research_check(self.task, audit=True)
+        self.assertEqual(json.loads((self.task / "searcher_worklog.json").read_text())["search_call_count"], 0)
+        self.assertEqual(api_coder.native_search_excerpts(self.task), [])
+        log.unlink()
+        with self.assertRaises(SystemExit):
+            validate.research_check(self.task)
+
+        for label, events, report in (
+            ("uncited", event, "A register was consulted."),
+            ("extra citation", event, f"Records at {url} and {other}."),
+            ("mentioned URL only", event, f"See {other}."),
+            ("report URL only", b"", f"See {url}."),
+            ("failed open", search_event("o", action={"type": "open_page", "url": url}, error="failed"), f"See {url}."),
+        ):
+            with self.subTest(label=label):
+                self.capture_native(events, report, [])
+                with self.assertRaises(SystemExit):
+                    validate.research_check(self.task)
+
+    def test_legacy_native_contract_keeps_its_search_and_source_minimums(self):
+        del self.contract["validation_policy"]
+        self.prepare_native_route()
+        url = "https://example.test/record"
+        for events, report, diagnostic in (
+            (search_event("s", results=[]), "The source is unresolved.", "at least one source URL"),
+            (search_event("o", action={"type": "open_page", "url": url}), f"See {url}.", "within 1..1"),
+        ):
+            with self.subTest(diagnostic=diagnostic):
+                self.capture_native(events, report, ["Unresolved"])
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output), self.assertRaises(SystemExit):
+                    validate.research_check(self.task)
+                self.assertIn(diagnostic, output.getvalue())
 
     def test_native_format_rejects_tampered_returned_results(self):
         self.contract["routing"]["requested_route"] = "online_agent"

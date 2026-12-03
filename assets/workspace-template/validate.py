@@ -405,7 +405,7 @@ def validate_research_report(task_root: Path, check: Validation, *, legacy: bool
 
 
 def validate_native_research(
-    task_root: Path, pages: list[str], report: str, check: Validation,
+    task_root: Path, pages: list[str], report: str, check: Validation, *, open_gaps: Any, legacy: bool,
 ) -> tuple[int, int]:
     """Validate launcher-owned native evidence even under format acceptance."""
     native_searches = load_ndjson(
@@ -420,12 +420,13 @@ def validate_native_research(
         "native source metadata",
         native_task_root=task_root,
     )
+    empty_searches = 0
+    opened_urls: set[str] = set()
     try:
-        verify_returned_search_results(task_root, native_searches)
+        empty_searches, opened_urls = verify_returned_search_results(task_root, native_searches)
     except (OSError, ValueError, RecursionError) as exc:
         check.errors.append(str(exc))
     searches = sum(row.get("action") == "search" for row in native_searches)
-    check.require(bool(native_sources), "Codex-native research must expose at least one source URL")
     seen_urls: set[str] = set()
     for position, row in enumerate(native_sources, 1):
         url = str(row.get("url", "")).strip()
@@ -464,6 +465,15 @@ def validate_native_research(
         if (url := normalize_native_url(match))
     }
     check.require(report_urls <= seen_urls, "Every URL in research_report.md must appear in native_sources.ndjson")
+    if legacy:
+        check.require(bool(native_sources), "Codex-native research must expose at least one source URL")
+    elif not native_sources:
+        documented_gap = isinstance(open_gaps, list) and any(isinstance(gap, str) and gap.strip() for gap in open_gaps)
+        check.require(searches > 0 and empty_searches == searches and documented_gap,
+                      "A source-free native run needs verified empty search results and a documented open gap")
+    if not legacy and not searches:
+        check.require(bool(report_urls) and report_urls <= opened_urls,
+                      "With zero keyword searches, each report citation must identify a verified native open target")
     return searches, len(native_sources)
 
 
@@ -537,7 +547,9 @@ def validate_online_research(
     legacy = "validation_policy" not in contract
     provider_searches = audit_online_worklog(task_root, worklog, check, legacy=legacy) if strict else 0
     if native_capture:
-        searches, source_count = validate_native_research(task_root, pages, report, check)
+        searches, source_count = validate_native_research(
+            task_root, pages, report, check, open_gaps=worklog.get("open_gaps"), legacy=legacy,
+        )
         check.require(type(worklog.get("native_source_count")) is int and worklog["native_source_count"] == source_count,
                       "Worklog native_source_count differs from native_sources.ndjson")
     else:
@@ -547,7 +559,7 @@ def validate_online_research(
     count_source = "native_searches.ndjson" if native_capture else "research_log.ndjson"
     check.require(type(worklog.get("search_call_count")) is int and worklog["search_call_count"] == searches,
                   f"Worklog search_call_count differs from {count_source}")
-    minimum = 1 if native_capture or legacy else 0
+    minimum = 1 if legacy else 0
     check.require(minimum <= searches <= maximum, f"Search call count must be within {minimum}..{maximum}")
     check.require(worklog.get("frozen_pages") == pages, "frozen_pages must exactly match cached pages in sorted order")
     check.require(type(worklog.get("frozen_page_count")) is int and worklog["frozen_page_count"] == len(pages),

@@ -59,6 +59,24 @@ def native_event_action_and_query(item: dict[str, Any]) -> tuple[str, str]:
     return name, query
 
 
+def native_action_evidence(item: dict[str, Any], action_name: str) -> tuple[bool, str]:
+    """Identify an explicit empty result list or the URL targeted by a completed open."""
+    action = item.get("action")
+    if not isinstance(action, dict):
+        action = {}
+    for entry in (item, action):
+        if entry.get("error") or entry.get("status") not in (None, "completed", "success", "succeeded"):
+            return False, ""
+    if action_name == "search":
+        results = [entry["results"] for entry in (item, action) if "results" in entry]
+        return bool(results) and all(value == [] for value in results), ""
+    if action_name == "open_page":
+        target = action.get("url") or item.get("url") or action.get("query") or item.get("query")
+        if isinstance(target, str) and not any(char.isspace() for char in target.strip()):
+            return False, normalize_native_url(target)
+    return False, ""
+
+
 def delivered_search_results(item: dict[str, Any], limit: int) -> list[dict[str, Any]]:
     """Retain actual result fields verbatim, along with their position in the event."""
     returned = []
@@ -107,8 +125,10 @@ def bounded_native_receipt(task_root: Path, name: str) -> str:
     return raw.decode("utf-8-sig")
 
 
-def verify_returned_search_results(task_root: Path, searches: list[dict[str, Any]]) -> None:
-    """Replay each claimed physical event once and require the exact returned result projection."""
+def verify_returned_search_results(task_root: Path, searches: list[dict[str, Any]]) -> tuple[int, set[str]]:
+    """Verify located events and return the explicit empty search count and opened URLs."""
+    empty_searches = 0
+    opened_urls: set[str] = set()
     by_log: dict[str, dict[int, dict[str, Any]]] = {}
     result_count = 0
     for row in searches:
@@ -116,11 +136,11 @@ def verify_returned_search_results(task_root: Path, searches: list[dict[str, Any
             continue  # Legacy metadata-only receipt.
         name = row.get("event_log")
         line = row.get("event_line")
-        results = row.get("returned_results")
+        results = row.get("returned_results", [])
         if not isinstance(name, str) or not ATTEMPT_LOG_NAME.fullmatch(name) or type(line) is not int or line < 1:
             raise ValueError("Invalid native returned-result event locator")
-        if not isinstance(results, list) or not results:
-            raise ValueError("Native returned results must be a nonempty list")
+        if not isinstance(results, list):
+            raise ValueError("Native returned results must be a list")
         result_count += len(results)
         if result_count + len(searches) > MAX_NATIVE_ITEMS:
             raise ValueError("Native returned results exceed the metadata item limit")
@@ -143,9 +163,18 @@ def verify_returned_search_results(task_root: Path, searches: list[dict[str, Any
                     or expected.get("event_sha256") != hashlib.sha256(raw).hexdigest()
                     or expected.get("event_id") != returned_event_id(item, name, line)
                     or (expected.get("action"), expected.get("query")) != native_event_action_and_query(item)
-                    or expected["returned_results"] != delivered_search_results(item, MAX_NATIVE_ITEMS)):
+                    or expected.get("returned_results", []) != delivered_search_results(item, MAX_NATIVE_ITEMS)):
                     raise ValueError(f"Native returned results differ from the captured event: {name}:{line}")
+                empty_search, target = native_action_evidence(item, expected["action"])
+                if not expected.get("returned_results"):
+                    if not (empty_search or target) or ("returned_results" in expected) != empty_search:
+                        raise ValueError(f"Native action receipt differs from the captured event: {name}:{line}")
+                if empty_search:
+                    empty_searches += 1
+                if target:
+                    opened_urls.add(target)
                 if not pending:
                     break
         if pending:
             raise ValueError(f"Native returned-result event line is missing: {name}:{min(pending)}")
+    return empty_searches, opened_urls

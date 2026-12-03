@@ -22,7 +22,8 @@ from typing import Any
 from router import route_contract
 from tools.immutable_storage import contained, resolved_path
 from tools.native_search_capture import (
-    bounded_event_records, completed_item, delivered_search_results, native_event_action_and_query, returned_event_id,
+    bounded_event_records, completed_item, delivered_search_results, native_action_evidence,
+    native_event_action_and_query, returned_event_id,
     normalize_native_url as _clean_native_url,
 )
 from tools.task_integrity import batch_directory_lock, prepare_identity, seal_completion, stable_contract, verify_completion
@@ -1145,15 +1146,17 @@ def extract_codex_native_archive(
                 "query": query,
                 "urls": event_urls,
             }
-            if returned:
+            empty_search, direct_open = native_action_evidence(item, action_name)
+            if returned or (event_log and (empty_search or direct_open)):
                 event_id = returned_event_id(item, event_log, event_line)
                 row.update({
                     "event_id": event_id,
                     "event_log": event_log or None,
                     "event_line": event_line,
                     "event_sha256": hashlib.sha256(raw).hexdigest(),
-                    "returned_results": returned,
                 })
+                if returned or empty_search:
+                    row["returned_results"] = returned
             searches.append(row)
             for url in event_urls:
                 observe(url, "native_search_event", event_id)
