@@ -72,7 +72,7 @@ def check_release_metadata() -> None:
     citation = (ROOT / "CITATION.cff").read_text(encoding="utf-8")
     for marker in (
         "cff-version: 1.2.0",
-        "version: 0.4.0",
+        "version: 0.4.1",
         "type: software",
         'given-names: "Yifei"',
         'doi: "10.48550/arXiv.2603.18010"',

@@ -6,7 +6,7 @@ S² Searcher is an evidence-preserving research agent for Codex and Claude Code.
 
 Online work supports two acquisition paths without changing that research method. Codex uses its native web search by default while the S² launcher automatically records observable queries, search actions, cited URLs, and optional background source snapshots. The provider path uses explicit search and retrieval APIs and archives exact line-addressable evidence; it remains available for Claude, reproducible provider runs, and projects that need claim-level frozen citations.
 
-This standalone skill, previously named Research Workspace Builder, is maintained by Yifei Zhu. The current release is [v0.4.0](https://github.com/yifeifrank/s2-searcher/releases/tag/v0.4.0). It is also the first skill curated by [S² Forge](https://github.com/yifeifrank/s2-forge). Its conceptual framework is described in the publicly available preprint [“Agentic Framework for Political Biography Extraction”](https://arxiv.org/abs/2603.18010), which remains under review.
+This standalone skill, previously named Research Workspace Builder, is maintained by Yifei Zhu. The current release is [v0.4.1](https://github.com/yifeifrank/s2-searcher/releases/tag/v0.4.1). It is also the first skill curated by [S² Forge](https://github.com/yifeifrank/s2-forge). Its conceptual framework is described in the publicly available preprint [“Agentic Framework for Political Biography Extraction”](https://arxiv.org/abs/2603.18010), which remains under review.
 
 ## Two work modes, one evidence system
 

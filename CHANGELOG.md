@@ -2,6 +2,13 @@
 
 All notable changes are documented here. This project follows semantic versioning after the initial preview.
 
+## [0.4.1] - 2026-12-04
+
+- Researchers can archive an exact passage from a Codex or provider search result by recording its URL and wording. The extractor receives only explicitly selected search snippets, with their source and position in the saved return. Selected snippets remain usable when the original page cannot be retrieved.
+- Historical recoding can include explicitly selected excerpts from a verified replay receipt. Selections that cannot be matched or cannot fit the extraction budget stop the request before an API call.
+- New contracts accept both `complete` and `completed` in online worklogs and allow the actual number of attempts per item. The task-wide search budget still applies.
+- New Codex-native contracts accept a documented unresolved gap after verified empty search results and can cite directly opened URLs with zero keyword searches. Both cases are checked against the original attempt log. Legacy contracts retain their prior validation rules.
+
 ## [0.4.0] - 2026-12-03
 
 - Codex search evidence retains the exact returned passage and its event locator even when the source page cannot be retrieved. The optional extractor receives one evidence list with distinct representations for source pages and search excerpts.
